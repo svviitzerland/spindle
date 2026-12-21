@@ -1,63 +1,105 @@
 <div align="center">
 
-<img src="docs/icon.png" width="120" alt="Spindle">
+<img src="docs/icon.png" width="128" alt="Spindle">
 
 # Spindle
 
 **A turntable for your Mac desktop.**
 
-Play something in Music or Spotify and its cover drops onto the record.
-The platter spins while the track plays, and stops when you pause.
+Play something in Music or Spotify and its cover drops onto the record.<br>
+The platter turns while the track plays. Pause, and the arm goes home.
 
-<img src="docs/hero.jpg" alt="Spindle running on the desktop">
+[Download](../../releases) · [Scenes](#scenes) · [How it works](#how-it-works) · [Build it](#build-from-source)
+
+<img src="docs/hero.gif" alt="Spindle on the desktop: a record turning in morning light, with the song and its lyrics on the wall">
 
 </div>
 
-## Features
+## Why
 
-* Your album art, on a spinning record, behind your desktop icons
-* Eight scenes to pick from
-* Coloured pressings, and you can add your own
-* Can match your lock screen too
-* Lyrics, in sync, in a place chosen for each scene (experimental)
-* Lives in the menu bar and stays out of the way
-* Free and open source
+A wallpaper is the thing you look at most and notice least. Spindle makes it
+a small room with a record playing in it: real sunlight through a real
+window, your album on the platter, the words of the song on the wall.
 
-## Scenes
+It lives in the menu bar, stays behind your icons, and costs almost nothing
+while it runs.
 
-<img src="docs/scenes.jpg" alt="The eight scenes">
+## What you get
 
 | | |
 | --- | --- |
-| **Daylight** | Morning, and the window is doing most of the work |
-| **Gallery** | A white room, a wooden desk, the blinds half open |
-| **Sage** | Green walls, pale oak, and a quiet afternoon |
-| **Clay** | Terracotta plaster, low sun, one plant for balance |
-| **Conservatory** | White walls, light oak, and more plants than sense |
-| **Dusk** | Blue outside, warm inside, the last side of the night |
-| **Lamplight** | One lamp, side two, nobody else awake |
-| **Overhead** | Straight down on the deck, nothing else in the frame |
+| **Your music, on the deck** | The cover becomes the sleeve and the label. The last record you played joins the stack beside it. |
+| **Light that behaves** | Every room is path traced: bounced light, soft shadows, a real lens with real blur. No flat shading, no fake glow. |
+| **Eight rooms** | From a bright morning to one lamp at midnight. Or let it follow the clock and change through the day. |
+| **Coloured pressings** | Black, clear, ruby, sea glass, bone, ember. Add your own with a small JSON file. |
+| **Lyrics on the wall** | In time with the song, set on the calmest part of the wall, in a colour that reads against it. |
+| **Lock screen to match** | The same room, the same record, when you lock the Mac. |
+| **Quiet** | No Dock icon, no window. A menu bar item and a settings pane. |
+
+## Scenes
+
+<table>
+<tr>
+<td width="50%"><img src="docs/scenes/daylight.jpg" alt="Daylight"><br><b>Daylight</b><br>Morning, and the window is doing most of the work.</td>
+<td width="50%"><img src="docs/scenes/gallery.jpg" alt="Gallery"><br><b>Gallery</b><br>A white room, a wooden desk, the blinds half open.</td>
+</tr>
+<tr>
+<td><img src="docs/scenes/sage.jpg" alt="Sage"><br><b>Sage</b><br>Green walls, pale oak, and a quiet afternoon.</td>
+<td><img src="docs/scenes/clay.jpg" alt="Clay"><br><b>Clay</b><br>Terracotta plaster, low sun, one plant for balance.</td>
+</tr>
+<tr>
+<td><img src="docs/scenes/conservatory.jpg" alt="Conservatory"><br><b>Conservatory</b><br>White walls, light oak, and more plants than sense.</td>
+<td><img src="docs/scenes/dusk.jpg" alt="Dusk"><br><b>Dusk</b><br>Blue outside, warm inside, the last side of the night.</td>
+</tr>
+<tr>
+<td><img src="docs/scenes/lamplight.jpg" alt="Lamplight"><br><b>Lamplight</b><br>One lamp, side two, nobody else awake.</td>
+<td><img src="docs/scenes/overhead.jpg" alt="Overhead"><br><b>Overhead</b><br>Straight down on the deck, nothing else in the frame.</td>
+</tr>
+</table>
 
 ## Install
 
 Download the latest `.dmg` from [Releases](../../releases), open it, and drag
-Spindle to your Applications folder.
+Spindle to your Applications folder. It needs macOS 13 or later.
 
-The first time it runs, macOS asks for permission to read Music or Spotify.
-Allow it, and your cover art shows up.
+The first time it runs, macOS asks whether Spindle may control Music or
+Spotify. That is how it reads the track and the cover. Allow it, and your
+album shows up on the deck.
 
-Nothing leaves your Mac unless you turn on **Look lyrics up online**, which
+The first time you open a scene it takes a little under a minute to develop,
+and sharpens in place while it does. After that it is kept on disk and
+appears at once.
+
+## Privacy
+
+Nothing leaves your Mac unless you turn on **Look lyrics up online**. That
 sends the track name, artist, album and length to `lrclib.net` so it can find
-the words. That setting is off until you switch it on, and it is the only
-thing in Spindle that talks to anything.
+the words. It is off until you switch it on, and it is the only thing in
+Spindle that talks to anything.
 
-Lyrics are marked experimental: whether a track has any, and whether the lines
-are timed, depends entirely on what the database holds for it.
+Lyrics are marked experimental: whether a track has any, and whether the
+lines are timed, depends entirely on what the database holds for it.
+
+## How it works
+
+Spindle is written in Rust. The room is drawn by a small path tracer that
+runs on the GPU through `wgpu` and Metal.
+
+1. **Bake.** The room does not move, so it is traced once into three layers:
+   the picture, the light falling on the album art, and where that art is.
+2. **Keep.** The finished layers go to `~/Library/Caches/Spindle`, so the same
+   room on the same display never has to be traced twice.
+3. **Develop.** Each frame is one cheap pass that lays your cover into the
+   picture, turns the label, and tone maps the result. While a record plays,
+   that pass is all that runs.
+
+The tonearm is traced separately, so moving it re-bakes only the corner of
+the frame it can reach.
 
 ## Build from source
 
-You need macOS 13 or later and the Xcode Command Line Tools
-(`xcode-select --install`).
+You need macOS 13 or later, the Xcode Command Line Tools
+(`xcode-select --install`) and [Rust](https://rustup.rs).
 
 ```sh
 git clone https://github.com/svviitzerland/spindle.git
@@ -66,6 +108,18 @@ make run
 ```
 
 `make run` builds the app and launches it. `make stop` quits it.
+
+The same binary renders stills, which is the quickest way to try a scene or
+make a wallpaper for another machine:
+
+```sh
+target/release/spindle render --scene lamplight --size 3840x2160 --out ~/Desktop/lamplight.png
+target/release/spindle contact --out ~/Desktop/every-scene.png
+target/release/spindle scenes
+```
+
+The original Swift and SceneKit version is kept on the
+[`swift`](../../tree/swift) branch.
 
 ## License
 
