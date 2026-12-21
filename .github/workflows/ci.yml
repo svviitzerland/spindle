@@ -18,24 +18,27 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Show toolchain
-        run: swift --version
+        run: rustc --version && cargo --version
 
-      - name: Cache SwiftPM build
+      - name: Cache the cargo build
         uses: actions/cache@v4
         with:
-          path: .build
-          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift') }}
-          restore-keys: spm-${{ runner.os }}-
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
 
       - name: Build, exercise the CLI, assemble the bundle
         run: make check
 
       - name: Render a frame
-        # Offscreen rendering needs a Metal device. Hosted runners normally
+        # Path tracing needs a Metal device. Hosted runners normally
         # have one, but a missing GPU should not fail the build — it would say
         # nothing about the code under review.
         run: |
-          if .build/release/spindle render --scene lamplight --size 640x360 --out /tmp/smoke.png; then
+          if target/release/spindle render --scene lamplight --size 640x360 --quality draft --out /tmp/smoke.png; then
             test -s /tmp/smoke.png
             echo "rendered $(stat -f%z /tmp/smoke.png) bytes"
           else

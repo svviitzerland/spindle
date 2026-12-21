@@ -1,0 +1,231 @@
+//! Turning a scene into finished layers, a little at a time.
+//!
+//! A bake is many passes over the picture, each one a handful of light
+//! paths per pixel folded into a running mean. It is cut into tiles so the
+//! GPU is never held for long: the desktop stays smooth while the room
+//! develops, and the work can be dropped between any two tiles.
+
+use super::bvh::Packed;
+use super::gpu::{Globals, Gpu, Image, Layers, SceneGpu, Tex};
+use crate::scene::deck::ArmPose;
+use crate::scene::Built;
+use bytemuck::Zeroable;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How much light to gather. More passes, less noise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quality {
+    pub passes: u32,
+    pub spp: u32,
+}
+
+impl Quality {
+    pub const DRAFT: Quality = Quality { passes: 2, spp: 8 };
+    pub const PREVIEW: Quality = Quality { passes: 4, spp: 12 };
+    pub const FINAL: Quality = Quality { passes: 16, spp: 16 };
+}
+
+/// A scene on the GPU, ready to be traced from its camera at one size.
+/// The heavy parts are shared, so the same room can be traced small for a
+/// preview and full size for the picture that replaces it.
+#[derive(Clone)]
+pub struct Stage {
+    pub gpu_scene: Arc<SceneGpu>,
+    pub globals: Globals,
+    pub built: Arc<Built>,
+    arm_root: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Stage {
+    pub fn new(gpu: &Gpu, built: Built, w: u32, h: u32) -> Stage {
+        let mut packed = Packed::default();
+        // Materials that let a shadow ray through, tinted.
+        let filters: Vec<bool> = built.mats.iter().map(|m| m.kind == 0 && m.p[3] > 0.5).collect();
+        packed.push(&built.fixed, &filters);
+        let arm_root = packed.push(&built.arm, &filters);
+        let gpu_scene = Arc::new(gpu.upload(&packed, &built.mats, &built.atlas));
+        let stage = Stage { gpu_scene, globals: Globals::zeroed(), built: Arc::new(built), arm_root, w, h };
+        stage.resized(w, h)
+    }
+
+    pub fn resized(&self, w: u32, h: u32) -> Stage {
+        let built = &self.built;
+        let arm = built.arm_matrix(ArmPose::Parked);
+        let mut globals = Globals::new(&built.camera, w, h, &built.lights, self.arm_root, arm);
+        // Bounced light brighter than this is a stray spark, not a surface.
+        // Measured against the exposure, so a dim room is held to a dimmer limit.
+        globals.opts[1] = 4.5 / 2f32.powf(built.look.exposure);
+        Stage { gpu_scene: self.gpu_scene.clone(), globals, built: built.clone(), arm_root: self.arm_root, w, h }
+    }
+
+    /// The part of the frame the tonearm and its shadow can touch, as
+    /// x, y, width, height. Everything outside it is the same whatever
+    /// the arm is doing.
+    pub fn arm_rect(&self) -> [u32; 4] {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for p in &self.built.arm_reach {
+            if let Some((x, y)) = self.globals.project(*p) {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        let pad = self.w as f32 * 0.035;
+        let clamp = |v: f32, hi: u32| v.clamp(0.0, hi as f32) as u32;
+        let (x0, y0) = (clamp(x0 - pad, self.w), clamp(y0 - pad, self.h));
+        let (x1, y1) = (clamp(x1 + pad, self.w), clamp(y1 + pad, self.h));
+        [x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)]
+    }
+}
+
+/// One bake in progress.
+pub struct Job {
+    pub layers: Arc<Layers>,
+    pub quality: Quality,
+    /// How long one tile should take. Short while a record is turning, so
+    /// the bake never holds a frame up; longer when nothing else is moving.
+    pub tile_secs: f32,
+    /// Offset of `layers` within the full frame, for a bake of one region.
+    origin: [u32; 2],
+    pose: ArmPose,
+    pass: u32,
+    tile: usize,
+    tiles: Vec<[u32; 4]>,
+    tile_px: u32,
+    seed: u32,
+    pass_time: f32,
+}
+
+impl Job {
+    /// Bake the whole frame.
+    pub fn full(gpu: &Gpu, stage: &Stage, pose: ArmPose, quality: Quality) -> Job {
+        Job::region(gpu, stage, pose, quality, [0, 0, stage.w, stage.h])
+    }
+
+    /// Bake only `rect` of the frame, into layers of that size.
+    pub fn region(gpu: &Gpu, _stage: &Stage, pose: ArmPose, quality: Quality, rect: [u32; 4]) -> Job {
+        let mut job = Job {
+            layers: Arc::new(gpu.layers(rect[2], rect[3])),
+            quality,
+            tile_secs: 0.030,
+            origin: [rect[0], rect[1]],
+            pose,
+            pass: 0,
+            tile: 0,
+            tiles: vec![],
+            tile_px: 128,
+            seed: rect[0] * 7919 + rect[1] * 104729,
+            pass_time: 0.0,
+        };
+        job.retile();
+        job
+    }
+
+    fn retile(&mut self) {
+        self.tiles.clear();
+        let (w, h, t) = (self.layers.w, self.layers.h, self.tile_px);
+        let mut y = 0;
+        while y < h {
+            let mut x = 0;
+            while x < w {
+                self.tiles.push([x, y, t.min(w - x), t.min(h - y)]);
+                x += t;
+            }
+            y += t;
+        }
+        // Middle first: that is where the deck is, and where the eye is.
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+        self.tiles.sort_by(|a, b| {
+            let d = |r: &[u32; 4]| (r[0] as f32 + r[2] as f32 * 0.5 - cx).powi(2) + (r[1] as f32 + r[3] as f32 * 0.5 - cy).powi(2);
+            d(a).total_cmp(&d(b))
+        });
+    }
+
+    pub fn done(&self) -> bool {
+        self.pass >= self.quality.passes
+    }
+
+    /// Passes completed so far. The layers hold a whole picture once this
+    /// is at least one.
+    pub fn passes_done(&self) -> u32 {
+        self.pass
+    }
+
+    pub fn pose(&self) -> ArmPose {
+        self.pose
+    }
+
+    /// Samples every pixel has had so far.
+    pub fn samples(&self) -> u32 {
+        self.pass * self.quality.spp
+    }
+
+    pub fn progress(&self) -> f32 {
+        (self.pass as f32 + self.tile as f32 / self.tiles.len().max(1) as f32) / self.quality.passes as f32
+    }
+
+    /// Trace tiles until `budget` has gone by or the bake is finished.
+    /// Returns true when a pass was completed during this call.
+    pub fn step(&mut self, gpu: &Gpu, stage: &Stage, budget: Duration) -> bool {
+        let start = Instant::now();
+        let mut finished_pass = false;
+        while !self.done() {
+            let mut g = stage.globals;
+            let arm = stage.built.arm_matrix(self.pose);
+            g.arm_inv = arm.inverse().to_cols_array();
+            g.arm_fwd = arm.to_cols_array();
+            g.res[2] = self.origin[0] as f32;
+            g.res[3] = self.origin[1] as f32;
+            g.counts[0] = self.seed.wrapping_add(self.pass.wrapping_mul(2654435761));
+            g.counts[1] = self.quality.spp;
+            let before = Instant::now();
+            gpu.trace(&stage.gpu_scene, &g, &self.layers, self.pass, self.tiles[self.tile]);
+            self.pass_time += before.elapsed().as_secs_f32();
+            self.tile += 1;
+            if self.tile == self.tiles.len() {
+                self.tile = 0;
+                self.pass += 1;
+                finished_pass = true;
+                // Aim each tile at a few tens of milliseconds: long enough
+                // to be efficient, short enough that nothing else stutters.
+                let per_px = self.pass_time / (self.layers.w * self.layers.h) as f32;
+                self.pass_time = 0.0;
+                let want = ((self.tile_secs / per_px.max(1e-9)).sqrt() as u32).clamp(64, 512) / 32 * 32;
+                if want != self.tile_px && !self.done() {
+                    self.tile_px = want;
+                    self.retile();
+                }
+            }
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        finished_pass
+    }
+}
+
+/// Bake a whole frame and return the finished layers with their glow.
+pub fn bake_now(gpu: &Gpu, stage: &Stage, pose: ArmPose, quality: Quality) -> (Arc<Layers>, Tex) {
+    let mut job = Job::full(gpu, stage, pose, quality);
+    while !job.done() {
+        job.step(gpu, stage, Duration::from_secs(3600));
+    }
+    let bloom = gpu.bloom(&job.layers, stage.built.look.exposure);
+    (job.layers, bloom)
+}
+
+/// Develop finished layers into an image.
+pub fn develop_image(gpu: &Gpu, stage: &Stage, layers: &Layers, bloom: &Tex, label: &Tex, sleeve: &Tex, last: &Tex, angle: f32, samples: u32) -> Image {
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let out = gpu.tex(layers.w, layers.h, format, "still");
+    gpu.develop(
+        &out.view,
+        format,
+        &super::gpu::Frame { layers, bloom, label, sleeve, last, arm: None, angle, look: stage.built.look, fade: 1.0, grain_seed: 0.0, samples, clean: None },
+    );
+    gpu.read(&out)
+}

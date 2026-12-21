@@ -2,18 +2,28 @@
 
 CONFIG ?= release
 APP    := dist/Spindle.app
+BIN    := target/$(CONFIG)/spindle
+CARGO  := cargo build $(if $(filter release,$(CONFIG)),--release,)
 
-.PHONY: all build universal app dmg run stop render icon check clean
+# The oldest macOS the app promises to run on; keep in step with Info.plist.
+export MACOSX_DEPLOYMENT_TARGET ?= 13.0
+
+.PHONY: all build universal app dmg run stop render contact icon check clean
 
 all: app
 
 ## Build the executable for this machine.
 build:
-	swift build -c $(CONFIG)
+	$(CARGO)
 
 ## Build for Apple Silicon and Intel in one binary. Used by releases.
 universal:
-	swift build -c $(CONFIG) --arch arm64 --arch x86_64
+	rustup target add aarch64-apple-darwin x86_64-apple-darwin
+	$(CARGO) --target aarch64-apple-darwin --target x86_64-apple-darwin
+	mkdir -p target/universal/$(CONFIG)
+	lipo -create -output target/universal/$(CONFIG)/spindle \
+		target/aarch64-apple-darwin/$(CONFIG)/spindle \
+		target/x86_64-apple-darwin/$(CONFIG)/spindle
 
 ## Assemble dist/Spindle.app. Pass VERSION=1.2.3 to stamp the Info.plist.
 app: build
@@ -37,17 +47,22 @@ SCENE ?= daylight
 SIZE  ?= 2560x1440
 OUT   ?= dist/spindle-$(SCENE).png
 render: build
-	.build/$(CONFIG)/spindle render --scene $(SCENE) --size $(SIZE) --out $(OUT)
+	$(BIN) render --scene $(SCENE) --size $(SIZE) --out $(OUT)
+
+## Every scene on one sheet: the only fair way to judge a palette.
+contact: build
+	$(BIN) contact --out dist/contact.png
 
 icon: build
-	.build/$(CONFIG)/spindle icon --out dist/icon
+	$(BIN) icon --out dist/icon
 
 ## What CI runs: build, exercise the CLI, assemble and verify the bundle.
 check: build
-	.build/$(CONFIG)/spindle --help > /dev/null
-	.build/$(CONFIG)/spindle scenes
+	$(BIN) --help > /dev/null
+	$(BIN) scenes
 	$(MAKE) app
 	codesign --verify --strict $(APP)
 
 clean:
-	rm -rf .build dist
+	cargo clean
+	rm -rf dist

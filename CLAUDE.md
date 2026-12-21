@@ -3,7 +3,8 @@
 A macOS menu-bar app that renders a 3-D turntable as the desktop wallpaper and
 shows the cover of whatever is playing in Music or Spotify.
 
-Swift 5.9+, SwiftPM only. No Xcode project, no dependencies.
+Rust, built with cargo. AppKit is reached through `objc2`; the picture is
+path traced on the GPU with `wgpu` (Metal) and WGSL.
 
 ## Commands
 
@@ -18,7 +19,7 @@ Render a frame instead of taking over the desktop — this is the fastest way to
 see a scene change:
 
 ```sh
-.build/release/spindle render --scene daylight --size 1100x619 --out /tmp/a.png
+target/release/spindle render --scene daylight --size 1100x619 --quality preview --out /tmp/a.png
 ```
 
 Scene ids: `daylight`, `gallery`, `sage`, `clay`, `conservatory`, `dusk`,
@@ -27,35 +28,49 @@ Scene ids: `daylight`, `gallery`, `sage`, `clay`, `conservatory`, `dusk`,
 Palettes can only be judged against each other, so render them all at once:
 
 ```sh
-.build/release/spindle contact --out /tmp/sheet.png
+target/release/spindle contact --quality preview --out /tmp/sheet.png
 ```
+
+`cargo build --no-default-features` leaves out the app and builds only the
+command-line renderer, which is all a scene change needs.
+
+## How a frame is made
+
+The room does not move, so it is traced once (`render/pt.wgsl`) into three
+HDR layers — the picture, the light falling on album art, and where that art
+is — and kept on disk (`render/cache.rs`). Each frame is then one cheap pass
+(`render/comp.wgsl`) that lays the art in, turns the label, and tone maps.
+The tonearm is a separate BVH placed by a matrix, so moving it re-bakes only
+the part of the frame it can reach.
 
 ## Where things live
 
-- `Scene/Palette.swift` — named colour schemes. Surfaces are grouped here so
-  a palette can be judged as a palette rather than as thirty loose numbers.
-- `Scene/ScenePreset.swift` — the shape of a scene. Nearly every field has a
-  default and anything palette-dependent is derived, so a preset states only
-  what makes it different.
-- `Scene/Presets.swift` — the scenes themselves. Add one to `all` and it
-  appears in the menu, the settings pane and `--scene` with no other change.
-- `Scene/Materials.swift` — the PBR library. Every material carries a roughness
-  and normal map; never a flat scalar.
-- `Scene/Deck.swift` — the turntable, in real millimetres.
-- `Wallpaper/WallpaperWindow.swift` — the desktop-level window.
+- `src/scene/presets.rs` — the scenes and their palettes. Add one to `all` and
+  it appears in the menu, the settings pane and `--scene` with no other change.
+- `src/scene/mod.rs` — the shape of a scene, and `build`, which turns one into
+  geometry, materials and lights: the room, the window, the desk.
+- `src/scene/mats.rs` — the material library. Surfaces are procedural in the
+  tracer by `kind` (wood, plaster, vinyl, felt…); never a flat colour.
+- `src/scene/deck.rs` — the turntable, in real metres.
+- `src/scene/props.rs` — what else is on the desk.
+- `src/render/` — mesh kit, BVH, the tracer, the bake scheduler, the compositor.
+- `src/app/mod.rs` — the app loop; `wall.rs` is one display's window and bake;
+  `nowplaying.rs` talks to Music and Spotify; `ui.rs` is the menu and settings.
 
-Tuning hooks (`SPINDLE_HDR=0`, `SPINDLE_LIGHT`, `SPINDLE_EXPOSURE`) are in
-`Scene/SceneTuning.swift`. Bake good values into the preset afterwards.
+Tuning hooks: `SPINDLE_EXPOSURE=<stops>` and `SPINDLE_STATS=1`. Bake good
+values into the preset afterwards.
 
-Two traps worth knowing before you touch lighting:
+Traps worth knowing before you touch lighting:
 
-- **Light intensities are not comparable across kinds.** SceneKit spreads an
-  area light over its whole rectangle, so an area light needs a figure roughly
-  an order of magnitude larger than a spot or omni. An omni at 11 will bury an
-  area light at 760.
-- **`fStop` is a blur strength, not an aperture.** SceneKit's defocus is far
-  weaker than the optics the number describes; anything above about 1.5 looks
-  like everything is in focus.
+- **Lights are physical and the room is closed.** Daylight comes in through a
+  real window in a side wall; block the window and the room goes dark. Raising
+  a light's radiance is rarely the fix — exposure (`Look::exposure`) usually is.
+- **A lamp lights the room through its shade** by way of shadow rays that pass
+  through `sheer` materials. Any other thin, bright thing in front of a small
+  light will be a field of fireflies.
+- **Anything that changes the picture changes the cache key** (`cache::key`
+  hashes geometry, materials, lights, camera and the tracer source). If you add
+  an input to the picture, add it there.
 
 ## Commits
 

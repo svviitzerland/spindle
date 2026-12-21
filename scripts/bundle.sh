@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Assemble a runnable Spindle.app around the SwiftPM binary.
+# Assemble a runnable Spindle.app around the cargo binary.
 #
 # macOS will not grant Apple Events permission to a bare executable, and a
 # desktop-level window needs a real bundle identity, so even `make run` goes
 # through here.
 #
-#   CONFIG=release|debug   which SwiftPM build to bundle (default: release)
+#   CONFIG=release|debug   which cargo profile to bundle (default: release)
 #   VERSION=1.2.3          stamped into the Info.plist (default: leave as-is)
 #   SIGN_IDENTITY=...      a Developer ID; unset means an ad-hoc signature
 set -euo pipefail
@@ -14,18 +14,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="${CONFIG:-release}"
 APP="$ROOT/dist/Spindle.app"
 
-# A universal build (`swift build --arch arm64 --arch x86_64`) lands somewhere
-# else entirely, so look there first.
-CONFIG_CAP="$(tr '[:lower:]' '[:upper:]' <<< "${CONFIG:0:1}")${CONFIG:1}"
+# A universal build (`make universal`) is two targets joined by lipo, and
+# lands in a directory of its own, so look there first.
 for candidate in \
-  "$ROOT/.build/apple/Products/$CONFIG_CAP/spindle" \
-  "$ROOT/.build/$CONFIG/spindle"
+  "$ROOT/target/universal/$CONFIG/spindle" \
+  "$ROOT/target/$CONFIG/spindle"
 do
   if [[ -x "$candidate" ]]; then BIN="$candidate"; break; fi
 done
 
 if [[ -z "${BIN:-}" ]]; then
-  echo "error: no spindle binary found — run 'swift build -c $CONFIG' first" >&2
+  echo "error: no spindle binary found — run 'make build' first" >&2
   exit 1
 fi
 

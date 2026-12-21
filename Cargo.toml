@@ -1,0 +1,38 @@
+[package]
+name = "spindle"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A turntable for your Mac desktop"
+
+[[bin]]
+name = "spindle"
+path = "src/main.rs"
+
+[dependencies]
+wgpu = { version = "31", default-features = false, features = ["metal", "wgsl"] }
+glam = { version = "0.30", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+png = "0.17"
+libc = "0.2"
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+objc2-app-kit = { version = "0.3", optional = true }
+objc2-quartz-core = { version = "0.3", optional = true }
+block2 = { version = "0.6", optional = true }
+
+[features]
+default = ["app"]
+# The menu-bar app. Without it the binary is the command-line renderer
+# only, which is all a scene change needs to be judged.
+app = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:objc2-quartz-core", "dep:block2"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.dev]
+opt-level = 2
