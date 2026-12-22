@@ -22,13 +22,18 @@ use crate::scene::deck::ArmPose;
 use crate::scene::{Align, TextPlacement};
 use crate::support::textfit;
 
-/// A whole room.
-pub const FINISHED: Quality = Quality { passes: 10, spp: 16 };
+/// A whole room: 128 paths a pixel. With the bounced light cleaned
+/// separately that leaves less noise than 160 did before, in rather less
+/// time; `scripts/noise.py` is how that was measured.
+pub const FINISHED: Quality = Quality { passes: 32, spp: 4 };
 /// A bake is speckled until it has had this many passes, and a speckled
 /// room is worse than a short wait: the old picture stays up until then.
-const PRESENTABLE: u32 = 3;
-/// The arm in a new place. A small patch, so it can afford fewer passes of more.
-const PATCH: Quality = Quality { passes: 4, spp: 32 };
+const PRESENTABLE: u32 = 8;
+/// Once a room is on screen it is cleaned and shown again every so many
+/// passes, not every one: cleaning costs about as much as a pass does.
+const REFRESH: u32 = 4;
+/// The arm in a new place.
+const PATCH: Quality = Quality { passes: 32, spp: 4 };
 /// A retina panel has more pixels than a soft-focus room has detail. Past
 /// this the bake is scaled up to fit, which costs nothing anyone can see
 /// and saves most of a minute.
@@ -78,14 +83,10 @@ pub struct Wall {
     job_is_final: bool,
     main: Option<Arc<Layers>>,
     main_is_final: bool,
-    /// Samples behind the picture on screen, which sets how hard it is denoised.
-    samples: u32,
     /// When the room on its way in was asked for, to time how long it takes.
     asked: std::time::Instant,
     /// The name the finished bake is kept under.
     key: String,
-    /// The light layers of `main`, denoised for the samples it has so far.
-    clean: Option<(Tex, Tex)>,
     bloom: Option<Tex>,
     pose: ArmPose,
     patch: Option<Patch>,
@@ -234,10 +235,8 @@ impl Wall {
             job_is_final: false,
             main: None,
             main_is_final: false,
-            samples: 0,
             asked: std::time::Instant::now(),
             key: String::new(),
-            clean: None,
             bloom: None,
             pose: ArmPose::Parked,
             patch: None,
@@ -306,13 +305,11 @@ impl Wall {
         self.key = cache::key(&stage);
         self.placement = placement;
         // A room baked before comes straight back off the disk.
-        if let Some((layers, held, samples)) = cache::load(gpu, &self.key, stage.w, stage.h) {
+        if let Some((layers, held)) = cache::load(gpu, &self.key, stage.w, stage.h) {
             self.bloom = Some(gpu.bloom(&layers, stage.built.look.exposure));
-            self.clean = Some(gpu.clean(&layers, samples));
             self.dissolve(if self.shown_once { 0.45 } else { 1.0 });
             self.main = Some(Arc::new(layers));
             self.main_is_final = true;
-            self.samples = samples;
             self.look = stage.built.look;
             self.pose = held;
             self.job = None;
@@ -416,7 +413,10 @@ impl Wall {
 
     fn bake(&mut self, gpu: &Gpu, budget: Duration, tile_secs: f32, wanted: ArmPose) -> bool {
         if let Some(mut job) = self.job.take() {
-            let Some(stage) = self.stage.as_ref() else { return false };
+            // A stage is a handful of shared pointers; its own copy leaves
+            // `self` free to be changed below.
+            let Some(stage) = self.stage.clone() else { return false };
+            let stage = &stage;
             job.tile_secs = tile_secs;
             let look = stage.built.look;
             let exposure = look.exposure;
@@ -426,25 +426,30 @@ impl Wall {
             }
             // With nothing on screen at all, anything beats black: the very
             // first picture is shown as soon as there is one.
-            let enough = if self.shown_once || self.main.is_some() { PRESENTABLE } else { 1 };
-            if !self.main_is_final && (job.passes_done() >= enough || job.done()) {
+            let enough = if self.shown_once || self.main.is_some() { PRESENTABLE } else { 2 };
+            let fresh = !self.main_is_final && (job.passes_done() >= enough || job.done());
+            if fresh {
                 self.note("on screen");
                 self.dissolve(if self.shown_once { 0.7 } else { 1.2 });
-                self.main = Some(job.layers.clone());
+                let (w, h) = job.size();
+                self.main = Some(Arc::new(gpu.layers(w, h)));
                 self.main_is_final = true;
                 self.look = look;
-                self.bloom = Some(gpu.bloom(&job.layers, exposure));
+                self.bloom = None;
             }
-            if self.main_is_final {
-                self.samples = job.samples();
-                self.clean = Some(gpu.clean(&job.layers, self.samples));
+            let due = fresh || job.done() || job.passes_done() % REFRESH == 0;
+            if let Some(main) = self.main.as_ref().filter(|_| self.main_is_final && due) {
+                // Cleaned afresh each time, from all the light so far.
+                job.resolve(gpu, stage, main);
+                if self.bloom.is_none() || job.done() {
+                    self.bloom = Some(gpu.bloom(main, exposure));
+                }
                 self.dirty = true;
-            }
-            if job.done() {
-                self.bloom = Some(gpu.bloom(&job.layers, exposure));
-                self.note("finished");
-                cache::save(gpu, &self.key, &job.layers, self.pose, job.samples());
-                return true;
+                if job.done() {
+                    self.note("finished");
+                    cache::save(gpu, &self.key, main, self.pose);
+                    return true;
+                }
             }
             self.job = Some(job);
             return false;
@@ -459,6 +464,7 @@ impl Wall {
                 job.tile_secs = tile_secs;
                 job.step(gpu, stage, budget);
                 if job.done() {
+                    job.resolve(gpu, stage, &patch.layers);
                     patch.job = None;
                     self.dirty = true;
                 }
@@ -473,14 +479,14 @@ impl Wall {
                 Some(layers) => Patch { job: None, layers, rect, pose: wanted, blend: 0.0, spare: false },
                 None => {
                     let job = Job::region(gpu, stage, wanted, PATCH, rect);
-                    Patch { layers: job.layers.clone(), job: Some(job), rect, pose: wanted, blend: 0.0, spare: false }
+                    Patch { layers: Arc::new(gpu.layers(rect[2], rect[3])), job: Some(job), rect, pose: wanted, blend: 0.0, spare: false }
                 }
             });
         } else if self.pose != ArmPose::Parked && known(&self.poses, ArmPose::Parked).is_none() {
             // While a record plays, get the rest position ready, so that
             // stopping the music lifts the arm at once.
             let job = Job::region(gpu, stage, ArmPose::Parked, PATCH, rect);
-            self.patch = Some(Patch { layers: job.layers.clone(), job: Some(job), rect, pose: ArmPose::Parked, blend: 0.0, spare: true });
+            self.patch = Some(Patch { layers: Arc::new(gpu.layers(rect[2], rect[3])), job: Some(job), rect, pose: ArmPose::Parked, blend: 0.0, spare: true });
         }
         false
     }
@@ -515,7 +521,6 @@ impl Wall {
             // move starts from here.
             if let Some(main) = self.main.as_ref() {
                 gpu.commit(&patch.layers, main, patch.rect[0], patch.rect[1]);
-                self.clean = Some(gpu.clean(main, self.samples));
             }
             self.pose = patch.pose;
             self.patch = None;
@@ -540,7 +545,10 @@ impl Wall {
         }
         let developed = self.developed.as_ref().expect("just made");
         let arm = self.patch.as_ref().filter(|p| p.blend > 0.0).map(|p| (&*p.layers, p.rect[0], p.rect[1], smooth(p.blend)));
+        // Both steps of a frame go to the GPU together.
+        let mut enc = gpu.encoder();
         gpu.develop(
+            &mut enc,
             &developed.view,
             DEVELOPED,
             &Frame {
@@ -554,12 +562,12 @@ impl Wall {
                 look: self.look,
                 fade: 1.0,
                 grain_seed,
-                samples: self.samples,
-                clean: self.clean.as_ref().map(|(b, a)| (b, a)),
             },
         );
         if self.text_stale {
             self.text_stale = false;
+            // The picture has to exist before it can be looked at.
+            gpu.submit(std::mem::replace(&mut enc, gpu.encoder()));
             let pixels = gpu.read(developed);
             let coverage = gpu.read_raw(&main.uv, 8);
             self.fit_text(&pixels, &coverage);
@@ -571,7 +579,8 @@ impl Wall {
             None if !self.shown_once => &gpu.black,
             None => developed,
         };
-        gpu.blit(&view, self.format, from, developed, smooth(self.mix));
+        gpu.blit(&mut enc, &view, self.format, from, developed, smooth(self.mix));
+        gpu.submit(enc);
         gpu.queue.present(frame);
         if self.mix >= 1.0 {
             self.shown_once = true;

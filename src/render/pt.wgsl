@@ -1,8 +1,20 @@
 // The path tracer.
 //
 // One fragment is one pixel, and it follows `spp` light paths before it
-// returns. Three things come out: the picture itself, and two layers that
-// let the album art be swapped and turned afterwards without tracing again.
+// returns. The picture comes out in parts, so that each can be cleaned the
+// way that suits it and the album art can be swapped and turned afterwards
+// without tracing again:
+//
+//   base   what must stay sharp: light straight from a source, and gloss
+//   glow   light that has bounced round the room before landing on a matte
+//          surface, with that surface's own colour left out. It is the
+//          noisy part and also the smooth part, so it can be blurred hard
+//   art    the light falling on album art, and `uv` where that art is
+//
+// A second, much cheaper entry point, `fs_first`, stops at the first
+// surface and writes down what it found there: `tone`, the colour that was
+// left out of `glow`, and `guide`, how the surface faces and how far off
+// it is, so that the blur knows where one surface ends and the next begins.
 
 struct Light {
     pos: vec4f,    // xyz, kind: 0 sun, 1 rectangle, 2 sphere
@@ -17,8 +29,8 @@ struct Globals {
     cam_up: vec4f,     // w: tan(half vertical fov)
     cam_fwd: vec4f,    // w: focus distance
     res: vec4f,        // full width, height, then the offset of this target
-    counts: vec4u,     // seed, samples, lights, arm root
-    opts: vec4f,       // bounces, clamp, blades, unused
+    counts: vec4u,     // seed, samples this pass, lights, arm root
+    opts: vec4f,       // bounces, clamp, blades, samples already taken
     arm_inv: mat4x4f,
     arm_fwd: mat4x4f,
     lights: array<Light, 6>,
@@ -48,19 +60,63 @@ const TAU = 6.2831853;
 const EPS = 2e-5;
 
 // MARK: Random numbers
+//
+// Samples are not thrown at random. Each pixel walks a Sobol sequence,
+// scrambled and shuffled its own way (Burley, "Practical Hash-based Owen
+// Scrambling", 2020), so that however many samples a pixel has had, they
+// are spread evenly over the lens, over each light and over each bounce
+// instead of clumping. The picture settles sooner for the same work, and
+// what noise is left differs from pixel to pixel instead of lining up.
 
-var<private> rng: u32;
+var<private> rng: u32;       // this pixel's own scramble
+var<private> sample_n: u32;  // which sample of the pixel this is
+var<private> dim: u32;       // which decision along the path is being made
 
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
     let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
     return (w >> 22u) ^ w;
 }
-fn rnd() -> f32 {
-    rng = pcg(rng);
-    return f32(rng >> 8u) * (1.0 / 16777216.0);
+
+// Owen scrambling of a number whose bits have been reversed.
+fn scramble(v: u32, seed: u32) -> u32 {
+    var x = v;
+    x ^= x * 0x3d20adeau;
+    x += seed;
+    x *= (seed >> 16u) | 1u;
+    x ^= x * 0x05526c56u;
+    x ^= x * 0x53a22864u;
+    return x;
 }
-fn rnd2() -> vec2f { return vec2f(rnd(), rnd()); }
+
+fn unit(v: u32) -> f32 { return f32(v >> 8u) * (1.0 / 16777216.0); }
+
+// Two numbers in [0, 1) for the next decision. Each decision gets the same
+// well-spread points in an order of its own, so no two are in step.
+fn rnd2() -> vec2f {
+    let key = pcg(rng ^ (dim * 0x9e3779b9u));
+    dim += 1u;
+    // The sequence was built with reversed bits, so stays that way.
+    let i = scramble(reverseBits(sample_n), key);
+    // First dimension: the index itself. Second: Sobol's, one bit at a time.
+    var y = 0u;
+    var v = 0x80000000u;
+    var n = reverseBits(i);
+    while n != 0u {
+        if (n & 1u) != 0u { y ^= v; }
+        n >>= 1u;
+        v ^= v >> 1u;
+    }
+    let x = reverseBits(scramble(reverseBits(i), pcg(key)));
+    y = reverseBits(scramble(reverseBits(y), pcg(key + 1u)));
+    return vec2f(unit(x), unit(y));
+}
+fn rnd() -> f32 {
+    let key = pcg(rng ^ (dim * 0x9e3779b9u));
+    dim += 1u;
+    let i = scramble(reverseBits(sample_n), key);
+    return unit(reverseBits(scramble(reverseBits(i), pcg(key))));
+}
 
 // MARK: Noise
 
@@ -511,6 +567,33 @@ fn light_pdf(i: i32, p: vec3f, wi: vec3f, t: f32) -> f32 {
     return 1.0 / (TAU * max(1.0 - cmax, 1e-7));
 }
 
+// Roughly how much light `i` could put on a surface at `p` facing `n`,
+// were nothing in the way. Only ever used to decide which light to ask.
+fn light_reach(i: i32, p: vec3f, n: vec3f, both_sides: bool) -> f32 {
+    let l = g.lights[i];
+    let kind = u32(l.pos.w);
+    let power = lum(l.color.rgb);
+    if kind == 0u {
+        let c = dot(l.pos.xyz, n);
+        return power * select(max(c, 0.0), abs(c), both_sides);
+    }
+    let d = l.pos.xyz - p;
+    let d2 = dot(d, d);
+    let w = d / sqrt(max(d2, 1e-12));
+    let c = dot(w, n);
+    let facing = select(max(c, 0.0), abs(c), both_sides);
+    if kind == 1u {
+        let cr = cross(l.u.xyz, l.v.xyz);
+        let area = 4.0 * length(cr);
+        // From its middle a sheet seen edge on gives nothing, though its
+        // near corner may; a little is kept for that.
+        let out = max(-dot(w, normalize(cr)), 0.0);
+        return power * area * (out * facing + 0.02) / (d2 + area);
+    }
+    let r2 = l.u.w * l.u.w;
+    return power * PI * r2 * (facing + 0.02) / max(d2, r2);
+}
+
 struct LightSample { wi: vec3f, dist: f32, radiance: vec3f, pdf: f32, delta: bool }
 
 fn sample_light(i: i32, p: vec3f) -> LightSample {
@@ -569,6 +652,7 @@ fn sample_light(i: i32, p: vec3f) -> LightSample {
 
 struct Sample {
     base: vec3f,
+    glow: vec3f,
     art: vec3f,
     slot: i32,
     uv: vec2f,
@@ -578,17 +662,28 @@ fn pow_heur(a: f32, b: f32) -> f32 { return a * a / max(a * a + b * b, 1e-20); }
 
 fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
     var out: Sample;
-    out.base = vec3f(0); out.art = vec3f(0); out.slot = -1;
+    out.base = vec3f(0); out.glow = vec3f(0); out.art = vec3f(0); out.slot = -1;
     var ro = ro_in;
     var rd = rd_in;
     var thr = vec3f(1.0);
-    // Whether this path's light is headed for the art layer.
-    var to_art = false;
+    // At the first surface matte and gloss part company. One path serves
+    // both from there on: whatever it finds is shared out, the gloss's
+    // share to the picture and the matte's, with the surface's own colour
+    // left out, to `side`: the art layer or the bounced-light one.
+    var share_base = vec3f(1.0);
+    var share_side = vec3f(0.0);
+    var side = 0;   // 0 none yet, 1 art, 2 glow
+    // The colour left out, kept so that how long the path is worth
+    // following is judged by what it will really add.
+    var held = vec3f(1.0);
     var last_pdf = -1.0;
     var last_p = ro;
     let bounces = i32(g.opts.x);
 
     for (var depth = 0; depth <= bounces; depth++) {
+        // Every bounce starts at a fixed place in the sequence, so that a
+        // decision is always paired with the same one in other samples.
+        dim = 4u + u32(depth) * 12u;
         var h = trace(ro, rd, 1e9);
         var li: i32;
         let tl = hit_lights(ro, rd, h.t, &li);
@@ -596,7 +691,8 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
             var w = 1.0;
             if last_pdf > 0.0 { w = pow_heur(last_pdf, light_pdf(li, last_p, rd, tl)); }
             let e = thr * g.lights[li].color.rgb * w;
-            if to_art { out.art += e; } else { out.base += e; }
+            out.base += share_base * e;
+            if side == 1 { out.art += share_side * e; } else if side == 2 { out.glow += share_side * e; }
             break;
         }
         if h.t >= 1e9 { break; }
@@ -621,7 +717,8 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
 
         if lum(s.emit) > 0.0 {
             let e = thr * s.emit;
-            if to_art { out.art += e; } else { out.base += e; }
+            out.base += share_base * e;
+            if side == 1 { out.art += share_side * e; } else if side == 2 { out.glow += share_side * e; }
         }
 
         // Shading frame.
@@ -637,16 +734,34 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
         let albedo = s.albedo;
 
         // Light arriving straight from each source.
-        // The first surface is lit by every source; after that one chosen at
-        // random stands in for all of them.
+        // The first surface is lit by every source; after that one stands in
+        // for all of them, chosen in proportion to how much it could give
+        // this point. A sunlit patch is then almost always asked about the
+        // sun, and a corner by the lamp about the lamp.
         let nl = i32(g.counts.z);
         var first_light = 0;
         var last_light = nl;
         var pick = 1.0;
         if depth > 0 && nl > 1 {
-            first_light = min(i32(rnd() * f32(nl)), nl - 1);
+            var share: array<f32, 6>;
+            var total = 0.0;
+            for (var i = 0; i < nl; i++) {
+                share[i] = light_reach(i, p, ng, s.trans > 0.0);
+                total += share[i];
+            }
+            // Never quite zero: the guess knows nothing of gloss or of a
+            // bumped normal, and a light that is never asked is a bias.
+            let floor = 0.1 / f32(nl);
+            let u = rnd();
+            var acc = 0.0;
+            first_light = nl - 1;
+            for (var i = 0; i < nl; i++) {
+                let chance = select(1.0 / f32(nl), 0.9 * share[i] / total + floor, total > 0.0);
+                acc += chance;
+                pick = 1.0 / chance;
+                if u < acc { first_light = i; break; }
+            }
             last_light = first_light + 1;
-            pick = f32(nl);
         }
         for (var i = first_light; i < last_light; i++) {
             var ls = sample_light(i, p);
@@ -666,13 +781,8 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
             var ws = 1.0;
             if !ls.delta {
                 let pc = spec_chance(s, wo);
-                if is_art {
-                    wd = pow_heur(ls.pdf, (1.0 - pc) * lobes.pdf_d);
-                    ws = pow_heur(ls.pdf, pc * lobes.pdf_s);
-                } else {
-                    wd = pow_heur(ls.pdf, pc * lobes.pdf_s + (1.0 - pc) * lobes.pdf_d);
-                    ws = wd;
-                }
+                wd = pow_heur(ls.pdf, pc * lobes.pdf_s + (1.0 - pc) * lobes.pdf_d);
+                ws = wd;
             }
             let scale = thr * ls.radiance * shadow_tint / ls.pdf;
             var d = scale * lobes.diff * wd;
@@ -681,10 +791,16 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
             if is_art && !through {
                 out.art += d;
                 out.base += sp;
-            } else if to_art {
-                out.art += min(d + sp, vec3f(g.opts.y));
+            } else if depth == 0 {
+                out.base += d + sp;
             } else {
-                out.base += select(min(d + sp, vec3f(g.opts.y)), d + sp, depth == 0);
+                // The limit on a stray spark is on what reaches the
+                // picture, so it is measured after the path's shares.
+                let worth = share_base + share_side * held;
+                let most = g.opts.y / max(max(worth.x, max(worth.y, worth.z)), 1e-4);
+                let e = min(d + sp, vec3f(most));
+                out.base += share_base * e;
+                if side == 1 { out.art += share_side * e; } else if side == 2 { out.glow += share_side * e; }
             }
         }
 
@@ -693,12 +809,10 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
         // Choose where the path goes next.
         let pc = spec_chance(s, wo);
         var wi: vec3f;
-        var spec_lobe = false;
         if rnd() < pc {
             let hh = ggx_sample(wo, s.ax, s.ay, rnd2());
             wi = reflect(-wo, hh);
             if wi.z <= 0.0 { break; }
-            spec_lobe = true;
         } else {
             wi = cosine_dir(rnd2());
             if rnd() < s.trans { wi.z = -wi.z; }
@@ -707,21 +821,16 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
         let pdf = pc * lobes.pdf_s + (1.0 - pc) * lobes.pdf_d;
         if pdf <= 1e-9 { break; }
         let through = wi.z < 0.0;
-        if is_art && !through {
-            // Follow one lobe only, so the two layers stay separable.
-            if spec_lobe {
-                thr *= lobes.spec / (pc * lobes.pdf_s);
-                last_pdf = pc * lobes.pdf_s;
-            } else {
-                thr *= lobes.diff / ((1.0 - pc) * lobes.pdf_d);
-                to_art = true;
-                last_pdf = (1.0 - pc) * lobes.pdf_d;
-            }
+        if depth == 0 && !through {
+            share_base = lobes.spec / pdf;
+            share_side = lobes.diff / pdf;
+            side = select(2, 1, is_art);
+            held = select(albedo, vec3f(0.6), is_art);
         } else {
             let f = lobes.spec + lobes.diff * select(albedo, vec3f(1.0), through);
             thr *= f / pdf;
-            last_pdf = pdf;
         }
+        last_pdf = pdf;
 
         let dir = normalize(tx * wi.x + ty * wi.y + s.n * wi.z);
         // A bumped normal can aim a reflection into the surface.
@@ -732,7 +841,8 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
 
         // Paths that have stopped carrying much are ended at random.
         if depth >= 1 {
-            let q = clamp(max(thr.x, max(thr.y, thr.z)), 0.05, 0.95);
+            let worth = thr * (share_base + share_side * held);
+            let q = clamp(max(worth.x, max(worth.y, worth.z)), 0.05, 0.95);
             if rnd() > q { break; }
             thr /= q;
         }
@@ -769,10 +879,32 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
     return o;
 }
 
+struct Ray { ro: vec3f, rd: vec3f }
+
+// Sample `n` of pixel `px`: somewhere within the pixel, through somewhere
+// on the lens.
+fn lens_ray(px: vec2f, n: u32) -> Ray {
+    sample_n = n;
+    dim = 0u;
+    // A tent a pixel wide on each side: slightly soft, the way film is.
+    let j = rnd2();
+    let tent = vec2f(
+        select(1.0 - sqrt(2.0 - 2.0 * j.x), sqrt(2.0 * j.x) - 1.0, j.x < 0.5),
+        select(1.0 - sqrt(2.0 - 2.0 * j.y), sqrt(2.0 * j.y) - 1.0, j.y < 0.5));
+    let q = (px + 0.5 + tent * 0.85) / g.res.xy * 2.0 - 1.0;
+    let dir = normalize(g.cam_fwd.xyz + g.cam_right.xyz * q.x * g.cam_right.w
+                        - g.cam_up.xyz * q.y * g.cam_up.w);
+    let focus = g.cam_pos.xyz + dir * (g.cam_fwd.w / dot(dir, g.cam_fwd.xyz));
+    let lens = aperture(rnd2()) * g.cam_pos.w;
+    let ro = g.cam_pos.xyz + g.cam_right.xyz * lens.x + g.cam_up.xyz * lens.y;
+    return Ray(ro, normalize(focus - ro));
+}
+
 struct FsOut {
     @location(0) base: vec4f,
     @location(1) art: vec4f,
     @location(2) uv: vec4f,
+    @location(3) glow: vec4f,
 }
 
 @fragment
@@ -780,28 +912,21 @@ fn fs(in: VsOut) -> FsOut {
     let px = floor(in.pos.xy) + g.res.zw;
     rng = pcg(u32(px.x) + pcg(u32(px.y) + pcg(g.counts.x)));
     let spp = i32(g.counts.y);
+    let first = u32(g.opts.w);
 
     var base = vec3f(0);
+    var glow = vec3f(0);
     var irr: array<vec3f, 3>;
     var cnt: array<f32, 3>;
     var su: array<vec3f, 3>;
     for (var k = 0; k < 3; k++) { irr[k] = vec3f(0); cnt[k] = 0.0; su[k] = vec3f(0); }
 
     for (var i = 0; i < spp; i++) {
-        // A tent a pixel wide on each side: slightly soft, the way film is.
-        let j = rnd2();
-        let tent = vec2f(
-            select(1.0 - sqrt(2.0 - 2.0 * j.x), sqrt(2.0 * j.x) - 1.0, j.x < 0.5),
-            select(1.0 - sqrt(2.0 - 2.0 * j.y), sqrt(2.0 * j.y) - 1.0, j.y < 0.5));
-        let q = (px + 0.5 + tent * 0.85) / g.res.xy * 2.0 - 1.0;
-        let dir = normalize(g.cam_fwd.xyz + g.cam_right.xyz * q.x * g.cam_right.w
-                            - g.cam_up.xyz * q.y * g.cam_up.w);
-        let focus = g.cam_pos.xyz + dir * (g.cam_fwd.w / dot(dir, g.cam_fwd.xyz));
-        let lens = aperture(rnd2()) * g.cam_pos.w;
-        let ro = g.cam_pos.xyz + g.cam_right.xyz * lens.x + g.cam_up.xyz * lens.y;
-        let s = path(ro, normalize(focus - ro));
-        if any(s.base != s.base) || any(s.art != s.art) { continue; }
+        let ray = lens_ray(px, first + u32(i));
+        let s = path(ray.ro, ray.rd);
+        if any(s.base != s.base) || any(s.art != s.art) || any(s.glow != s.glow) { continue; }
         base += s.base;
+        glow += s.glow;
         if s.slot >= 0 {
             irr[s.slot] += s.art;
             cnt[s.slot] += 1.0;
@@ -819,10 +944,10 @@ fn fs(in: VsOut) -> FsOut {
     }
 
     let inv = 1.0 / f32(spp);
-    let a = 1.0;
     var o: FsOut;
-    o.base = vec4f(base * inv, a);
-    o.art = vec4f(irr[k] * inv, a);
+    o.base = vec4f(base * inv, 1.0);
+    o.art = vec4f(irr[k] * inv, 1.0);
+    o.glow = vec4f(glow * inv, 1.0);
     let c = cnt[k] * inv;
     var mean = vec2f(0);
     var spread = 0.0;
@@ -830,9 +955,56 @@ fn fs(in: VsOut) -> FsOut {
         mean = su[k].xy / cnt[k];
         spread = max(su[k].z / cnt[k] - dot(mean, mean), 0.0);
     }
+    // Weighted by coverage so later passes average correctly.
     o.uv = vec4f((mean + vec2f(f32(k) * 2.0, 0.0)) * c, spread * c, c);
-    // Weighted by coverage so later passes average correctly; alpha carries
-    // the blend weight for this pass.
-    o.uv.w = c;
+    return o;
+}
+
+// MARK: The first surface
+
+struct FirstOut {
+    @location(0) tone: vec4f,
+    @location(1) guide: vec4f,   // facing across and up the frame, distance
+}
+
+// The same rays as `fs` sends, followed only as far as the first thing
+// they meet. No light is gathered, so this costs a small fraction of a pass.
+@fragment
+fn fs_first(in: VsOut) -> FirstOut {
+    let px = floor(in.pos.xy) + g.res.zw;
+    rng = pcg(u32(px.x) + pcg(u32(px.y) + pcg(g.counts.x)));
+    let spp = i32(g.counts.y);
+    var tone = vec3f(0);
+    var guide = vec3f(0);
+    for (var i = 0; i < spp; i++) {
+        let ray = lens_ray(px, u32(i));
+        var h = trace(ray.ro, ray.rd, 1e9);
+        var li: i32;
+        let tl = hit_lights(ray.ro, ray.rd, h.t, &li);
+        if li >= 0 { guide.z += tl; continue; }
+        if h.t >= 1e9 { continue; }
+        let tr = tris[h.tri];
+        let at = attrs[h.tri];
+        let w0 = 1.0 - h.u - h.v;
+        var ns = normalize(at.n0 * w0 + at.n1 * h.u + at.n2 * h.v);
+        var ng = normalize(cross(tr.e1, tr.e2));
+        if h.arm {
+            ns = normalize((g.arm_fwd * vec4f(ns, 0.0)).xyz);
+            ng = normalize((g.arm_fwd * vec4f(ng, 0.0)).xyz);
+        }
+        let uv = vec2f(at.u0, at.v0) * w0 + vec2f(at.u1, at.v1) * h.u + vec2f(at.u2, at.v2) * h.v;
+        if dot(ng, ray.rd) > 0.0 { ng = -ng; }
+        if dot(ns, ng) < 0.0 { ns = -ns; }
+        let s = surface(mats[tr.mat], ray.ro + ray.rd * h.t, uv, ns, ng, true);
+        // Art has no tone of its own here: it is laid in afterwards.
+        if s.art < 0 { tone += s.albedo; }
+        // The smooth normal, not the bumped one: orange peel on a wall is
+        // not an edge.
+        guide += vec3f(dot(ns, g.cam_right.xyz), dot(ns, g.cam_up.xyz), h.t);
+    }
+    let inv = 1.0 / f32(spp);
+    var o: FirstOut;
+    o.tone = vec4f(tone * inv, 1.0);
+    o.guide = vec4f(guide * inv, 1.0);
     return o;
 }

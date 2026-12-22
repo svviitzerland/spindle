@@ -7,6 +7,8 @@ use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 pub const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// A surface's own colour never leaves 0 to 1, so eight bits hold it.
+const TONE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 pub const MAX_LIGHTS: usize = 6;
 
 /// Eight bits a channel, sRGB, top row first.
@@ -152,11 +154,15 @@ pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pt_pipe: wgpu::RenderPipeline,
+    first_pipe: wgpu::RenderPipeline,
     pt_bgl: wgpu::BindGroupLayout,
     comp_bgl: wgpu::BindGroupLayout,
     comp_shader: wgpu::ShaderModule,
     comp_layout: wgpu::PipelineLayout,
     comp_pipes: std::sync::Mutex<Vec<(wgpu::TextureFormat, &'static str, std::sync::Arc<wgpu::RenderPipeline>)>>,
+    /// Uniform buffers for the passes that run every frame, reused so that
+    /// a turning record allocates nothing.
+    frame_ubos: [wgpu::Buffer; 2],
     sampler: wgpu::Sampler,
     pub black: Tex,
 }
@@ -168,7 +174,22 @@ pub struct Tex {
     pub h: u32,
 }
 
-/// The three layers a bake produces.
+/// What the tracer gathers, a pass at a time. See `pt.wgsl` for what is
+/// in each; `Gpu::resolve` turns them into `Layers`.
+pub struct Raw {
+    pub w: u32,
+    pub h: u32,
+    pub base: Tex,
+    pub art: Tex,
+    pub uv: Tex,
+    pub glow: Tex,
+    /// Written once, by the first-surface pass.
+    pub tone: Tex,
+    pub guide: Tex,
+}
+
+/// A finished picture, less the album art: the room, the light falling on
+/// the art, and where the art goes. This is what is kept and what is shown.
 pub struct Layers {
     pub w: u32,
     pub h: u32,
@@ -283,7 +304,28 @@ impl Gpu {
                 module: &pt_shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[target.clone(), target.clone(), target],
+                targets: &[target.clone(), target.clone(), target.clone(), target],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let first_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("first surface"),
+            layout: Some(&pt_layout),
+            vertex: wgpu::VertexState {
+                module: &pt_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &pt_shader,
+                entry_point: Some("fs_first"),
+                compilation_options: Default::default(),
+                targets: &[Some(TONE.into()), Some(HDR.into())],
             }),
             multiview_mask: None,
             cache: None,
@@ -314,17 +356,27 @@ impl Gpu {
             ..Default::default()
         });
         let black = make_tex(&device, 1, 1, HDR, 1, "black");
+        let frame_ubos = ["develop", "blit"].map(|label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<CompRaw>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
         Ok(Gpu {
             device,
             queue,
             instance,
             adapter,
             pt_pipe,
+            first_pipe,
             pt_bgl,
             comp_bgl,
             comp_shader,
             comp_layout,
             comp_pipes: Default::default(),
+            frame_ubos,
             sampler,
             black,
         })
@@ -367,6 +419,20 @@ impl Gpu {
 
     pub fn layers(&self, w: u32, h: u32) -> Layers {
         Layers { w, h, base: self.tex(w, h, HDR, "base"), art: self.tex(w, h, HDR, "art"), uv: self.tex(w, h, HDR, "uv") }
+    }
+
+    pub fn raw(&self, w: u32, h: u32) -> Raw {
+        let tex = |label| self.tex(w, h, HDR, label);
+        Raw {
+            w,
+            h,
+            base: tex("raw base"),
+            art: tex("raw art"),
+            uv: tex("raw uv"),
+            glow: tex("raw glow"),
+            tone: self.tex(w, h, TONE, "tone"),
+            guide: tex("guide"),
+        }
     }
 
     /// An image with its full chain of smaller copies, so art that is small
@@ -427,19 +493,11 @@ impl Gpu {
 
     /// Trace one rectangle of one pass and wait for it. `pass` counts from
     /// zero and sets how much weight the new samples carry in the mean.
-    pub fn trace(&self, scene: &SceneGpu, globals: &Globals, target: &Layers, pass: u32, rect: [u32; 4]) {
+    pub fn trace(&self, scene: &SceneGpu, globals: &Globals, target: &Raw, pass: u32, rect: [u32; 4]) {
         self.queue.write_buffer(&scene.globals, 0, bytemuck::bytes_of(globals));
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
-            fn attach(t: &Tex) -> Option<wgpu::RenderPassColorAttachment<'_>> {
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &t.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })
-            }
-            let attachments = [attach(&target.base), attach(&target.art), attach(&target.uv)];
+            let attachments = [attach(&target.base), attach(&target.art), attach(&target.uv), attach(&target.glow)];
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("trace"),
                 color_attachments: &attachments,
@@ -456,12 +514,37 @@ impl Gpu {
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: index, timeout: None });
     }
 
+    /// Note what the first surface in each pixel of `rect` is. Once per
+    /// bake: it is the same every pass.
+    pub fn trace_first(&self, scene: &SceneGpu, globals: &Globals, target: &Raw, rect: [u32; 4]) {
+        self.queue.write_buffer(&scene.globals, 0, bytemuck::bytes_of(globals));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let attachments = [attach(&target.tone), attach(&target.guide)];
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("first surface"),
+                color_attachments: &attachments,
+                ..Default::default()
+            });
+            rp.set_pipeline(&self.first_pipe);
+            rp.set_bind_group(0, &scene.bind, &[]);
+            rp.set_scissor_rect(rect[0], rect[1], rect[2], rect[3]);
+            rp.draw(0..3, 0..1);
+        }
+        let index = self.queue.submit([enc.finish()]);
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: index, timeout: None });
+    }
+
     fn comp_bind(&self, raw: &CompRaw, t: [&Tex; 10]) -> wgpu::BindGroup {
         let ubo = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("develop"),
             contents: bytemuck::bytes_of(raw),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        self.comp_bind_with(&ubo, t)
+    }
+
+    fn comp_bind_with(&self, ubo: &wgpu::Buffer, t: [&Tex; 10]) -> wgpu::BindGroup {
         let view = |i: usize| wgpu::BindingResource::TextureView(&t[i].view);
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("develop"),
@@ -526,28 +609,73 @@ impl Gpu {
         a
     }
 
-    /// Denoise the two light layers of a bake that has had `samples` a pixel.
-    pub fn clean(&self, layers: &Layers, samples: u32) -> (Tex, Tex) {
-        let base = self.tex(layers.w, layers.h, HDR, "clean base");
-        let art = self.tex(layers.w, layers.h, HDR, "clean art");
-        let (tolerance, stride) = denoise(samples);
-        let mut raw = CompRaw::zeroed();
-        raw.size = [layers.w as f32, layers.h as f32, tolerance, stride];
+    /// Turn what the tracer has gathered so far into a picture.
+    ///
+    /// Light that has bounced is the noisy part of a bake, and also the
+    /// part with nothing sharp in it once the surface's own colour is set
+    /// aside. So it is blurred hard, by a filter that widens with each
+    /// round and stops wherever the first surface turns or drops away
+    /// (Dammertz et al., "Edge-Avoiding À-Trous Wavelet Transform", 2010);
+    /// then the colour is put back and the sharp light added, lightly
+    /// cleaned. The light on album art gets the same wide filter.
+    ///
+    /// `tan` is the tangent of half the field of view, across and up, and
+    /// `full` and `origin` say where `raw` sits in the whole frame: the
+    /// filter works out where each pixel is in the room from them.
+    pub fn resolve(&self, raw: &Raw, samples: u32, tan: [f32; 2], full: [u32; 2], origin: [u32; 2], into: &Layers) {
+        let (w, h) = (raw.w, raw.h);
+        let guide = self.tex(w, h, HDR, "guide with art");
+        let scratch = [self.tex(w, h, HDR, "scratch a"), self.tex(w, h, HDR, "scratch b")];
         let k = &self.black;
-        let bind = self.comp_bind(&raw, [&layers.base, &layers.art, &layers.uv, k, k, k, k, k, k, k]);
+        let root = (samples.max(1) as f32).sqrt();
+        let mut u = CompRaw::zeroed();
+        u.size = [w as f32, h as f32, 0.0, 1.0];
+        u.rect = [tan[0], tan[1], origin[0] as f32, origin[1] as f32];
+        u.art = [full[0] as f32, full[1] as f32, 0.0, 0.0];
         let mut enc = self.device.create_command_encoder(&Default::default());
-        self.fullscreen(&mut enc, &base.view, &self.comp_pipe(HDR, "fs_clean_base"), &bind);
-        self.fullscreen(&mut enc, &art.view, &self.comp_pipe(HDR, "fs_clean_art"), &bind);
+
+        let bind = self.comp_bind(&u, [k, k, &raw.uv, k, k, &raw.guide, k, k, k, k]);
+        self.fullscreen(&mut enc, &guide.view, &self.comp_pipe(HDR, "fs_guide"), &bind);
+
+        // Noise falls with the square root of the samples, and the filter
+        // lets go at the same rate: fewer rounds, and less forgiving ones.
+        let rounds = if samples < 96 { 5 } else { 4 };
+        let tolerance = (9.0 / root).clamp(0.2, 2.5);
+        let spark = self.comp_pipe(HDR, "fs_spark");
+        let atrous = self.comp_pipe(HDR, "fs_atrous");
+        let smooth = |enc: &mut wgpu::CommandEncoder, from: &Tex, last: Option<&Tex>| {
+            let bind = self.comp_bind(&u, [k, k, k, from, k, k, k, k, k, k]);
+            self.fullscreen(enc, &scratch[0].view, &spark, &bind);
+            for round in 0..rounds {
+                let mut v = u;
+                v.size[2] = tolerance * 0.5f32.powi(round);
+                v.size[3] = (1 << round) as f32;
+                let (src, dst) = (&scratch[round as usize % 2], &scratch[(round as usize + 1) % 2]);
+                let dst = if round + 1 == rounds { last.unwrap_or(dst) } else { dst };
+                let bind = self.comp_bind(&v, [k, k, k, src, k, &guide, k, k, k, k]);
+                self.fullscreen(enc, &dst.view, &atrous, &bind);
+            }
+        };
+
+        smooth(&mut enc, &raw.art, Some(&into.art));
+        smooth(&mut enc, &raw.glow, None);
+        let glow = &scratch[rounds as usize % 2];
+        let mut v = u;
+        v.size[2] = (3.2 / root).clamp(0.14, 1.4);
+        v.size[3] = if samples < 48 { 2.0 } else { 1.0 };
+        let bind = self.comp_bind(&v, [&raw.base, k, &raw.uv, glow, &raw.tone, k, k, k, k, k]);
+        self.fullscreen(&mut enc, &into.base.view, &self.comp_pipe(HDR, "fs_fold"), &bind);
+
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        enc.copy_texture_to_texture(raw.uv.tex.as_image_copy(), into.uv.tex.as_image_copy(), size);
         self.queue.submit([enc.finish()]);
-        (base, art)
     }
 
-    /// Develop the layers into `view`.
-    pub fn develop(&self, view: &wgpu::TextureView, format: wgpu::TextureFormat, frame: &Frame) {
+    /// Develop the layers into `view`, as one step of `enc`.
+    pub fn develop(&self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, format: wgpu::TextureFormat, frame: &Frame) {
         let l = frame.layers;
         let mut raw = CompRaw::zeroed();
-        let (tolerance, stride) = if frame.clean.is_some() { (0.0, 1.0) } else { denoise(frame.samples) };
-        raw.size = [l.w as f32, l.h as f32, tolerance, stride];
+        raw.size = [l.w as f32, l.h as f32, 0.0, 0.0];
         raw.spin = [frame.angle, 2f32.powf(frame.look.exposure), frame.look.grain, frame.look.vignette];
         raw.look = [frame.look.contrast, frame.look.saturation, frame.look.bloom, frame.fade];
         raw.art = [frame.label.w as f32, frame.sleeve.w as f32, frame.last.w as f32, 0.0];
@@ -559,37 +687,50 @@ impl Gpu {
             raw.rect = [x as f32, y as f32, patch.w as f32, patch.h as f32];
             arm = [&patch.base, &patch.art, &patch.uv];
         }
-        let bind = self.comp_bind(
-            &raw,
-            [frame.clean.map_or(&l.base, |c| c.0), frame.clean.map_or(&l.art, |c| c.1), &l.uv, frame.bloom, frame.label, frame.sleeve, frame.last, arm[0], arm[1], arm[2]],
-        );
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        self.fullscreen(&mut enc, view, &self.comp_pipe(format, "fs"), &bind);
+        self.queue.write_buffer(&self.frame_ubos[0], 0, bytemuck::bytes_of(&raw));
+        let bind =
+            self.comp_bind_with(&self.frame_ubos[0], [&l.base, &l.art, &l.uv, frame.bloom, frame.label, frame.sleeve, frame.last, arm[0], arm[1], arm[2]]);
+        self.fullscreen(enc, view, &self.comp_pipe(format, "fs"), &bind);
+    }
+
+    pub fn encoder(&self) -> wgpu::CommandEncoder {
+        self.device.create_command_encoder(&Default::default())
+    }
+
+    pub fn submit(&self, enc: wgpu::CommandEncoder) {
         self.queue.submit([enc.finish()]);
     }
 
-    /// Make a finished patch part of the picture it was laid over.
+    /// Make a finished patch part of the picture it was laid over, with
+    /// the same soft edge it was shown with, so that no seam is left.
     pub fn commit(&self, patch: &Layers, into: &Layers, x: u32, y: u32) {
-        let mut enc = self.device.create_command_encoder(&Default::default());
+        let scratch = self.tex(patch.w, patch.h, HDR, "commit");
+        let mut raw = CompRaw::zeroed();
+        raw.rect = [x as f32, y as f32, patch.w as f32, patch.h as f32];
+        let k = &self.black;
+        let pipe = self.comp_pipe(HDR, "fs_commit");
+        let size = wgpu::Extent3d { width: patch.w, height: patch.h, depth_or_array_layers: 1 };
         for (from, to) in [(&patch.base, &into.base), (&patch.art, &into.art), (&patch.uv, &into.uv)] {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let bind = self.comp_bind(&raw, [to, k, k, from, k, k, k, k, k, k]);
+            self.fullscreen(&mut enc, &scratch.view, &pipe, &bind);
             let mut dst = to.tex.as_image_copy();
             dst.origin = wgpu::Origin3d { x, y, z: 0 };
-            let size = wgpu::Extent3d { width: patch.w, height: patch.h, depth_or_array_layers: 1 };
-            enc.copy_texture_to_texture(from.tex.as_image_copy(), dst, size);
+            enc.copy_texture_to_texture(scratch.tex.as_image_copy(), dst, size);
+            // One at a time: the next layer reuses the scratch.
+            self.queue.submit([enc.finish()]);
         }
-        self.queue.submit([enc.finish()]);
     }
 
     /// Put a developed picture on screen, scaled to fit, cross-faded with
-    /// the one before it by `t`.
-    pub fn blit(&self, view: &wgpu::TextureView, format: wgpu::TextureFormat, from: &Tex, to: &Tex, t: f32) {
+    /// the one before it by `t`, as one step of `enc`.
+    pub fn blit(&self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, format: wgpu::TextureFormat, from: &Tex, to: &Tex, t: f32) {
         let mut raw = CompRaw::zeroed();
         raw.look[3] = t;
         let k = &self.black;
-        let bind = self.comp_bind(&raw, [k, k, k, from, to, k, k, k, k, k]);
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        self.fullscreen(&mut enc, view, &self.comp_pipe(format, "fs_blit"), &bind);
-        self.queue.submit([enc.finish()]);
+        self.queue.write_buffer(&self.frame_ubos[1], 0, bytemuck::bytes_of(&raw));
+        let bind = self.comp_bind_with(&self.frame_ubos[1], [k, k, k, from, to, k, k, k, k, k]);
+        self.fullscreen(enc, view, &self.comp_pipe(format, "fs_blit"), &bind);
     }
 
     /// Read a texture back as eight-bit pixels, top row first.
@@ -653,18 +794,16 @@ pub struct Frame<'a> {
     pub look: Look,
     pub fade: f32,
     pub grain_seed: f32,
-    /// Samples a pixel gathered so far, which says how hard to denoise.
-    pub samples: u32,
-    /// The light layers already denoised by `Gpu::clean`, to save doing it here.
-    pub clean: Option<(&'a Tex, &'a Tex)>,
 }
 
-/// How far a neighbour may differ and still be averaged in, and how far
-/// apart the neighbours are. Noise falls with the square root of the
-/// sample count, so the filter lets go at the same rate.
-fn denoise(samples: u32) -> (f32, f32) {
-    let tolerance = (3.2 / (samples.max(1) as f32).sqrt()).clamp(0.14, 1.4);
-    (tolerance, if samples < 48 { 2.0 } else { 1.0 })
+/// A target that keeps what is already in it: a bake is drawn a tile at a time.
+fn attach(t: &Tex) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment {
+        view: &t.view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+    })
 }
 
 fn make_tex(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, levels: u32, label: &str) -> Tex {

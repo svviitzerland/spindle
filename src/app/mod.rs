@@ -344,7 +344,7 @@ impl App {
             job.tile_secs = tile;
             job.step(&self.gpu, stage, budget);
             if job.done() {
-                cache::save(&self.gpu, key, &job.layers, job.pose(), job.samples());
+                cache::save(&self.gpu, key, &job.resolved(&self.gpu, stage), job.pose());
                 self.ahead = None;
             }
             return;

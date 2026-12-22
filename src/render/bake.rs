@@ -6,14 +6,24 @@
 //! develops, and the work can be dropped between any two tiles.
 
 use super::bvh::Packed;
-use super::gpu::{Globals, Gpu, Image, Layers, SceneGpu, Tex};
+use super::gpu::{Globals, Gpu, Image, Layers, Raw, SceneGpu, Tex};
 use crate::scene::deck::ArmPose;
 use crate::scene::Built;
 use bytemuck::Zeroable;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How much light to gather. More passes, less noise.
+/// How much light to gather: `passes` times `spp` paths a pixel. More
+/// paths, less noise.
+///
+/// How they are divided matters a great deal. The GPU runs neighbouring
+/// pixels in step, and the longer each is kept busy the further out of step
+/// they fall, with the short paths waiting on the long ones. Measured on an
+/// M5, a pass of 4 paths a pixel traces a third to a half as many again per
+/// second as a pass of 16, and nearly four times as many as a pass of 32.
+/// So: many small passes. Below 4 there is nothing more to gain, and the running
+/// mean, kept in half floats, cannot tell a late pass from none at all
+/// once there have been a few hundred.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quality {
     pub passes: u32,
@@ -21,10 +31,14 @@ pub struct Quality {
 }
 
 impl Quality {
-    pub const DRAFT: Quality = Quality { passes: 2, spp: 8 };
-    pub const PREVIEW: Quality = Quality { passes: 4, spp: 12 };
-    pub const FINAL: Quality = Quality { passes: 16, spp: 16 };
+    pub const DRAFT: Quality = Quality { passes: 4, spp: 4 };
+    pub const PREVIEW: Quality = Quality { passes: 12, spp: 4 };
+    pub const FINAL: Quality = Quality { passes: 64, spp: 4 };
 }
+
+/// Rays a pixel sent to find out what its first surface is. They gather no
+/// light, so there can be plenty: an out-of-focus edge needs them.
+const SURVEY: u32 = 32;
 
 /// A scene on the GPU, ready to be traced from its camera at one size.
 /// The heavy parts are shared, so the same room can be traced small for a
@@ -84,7 +98,8 @@ impl Stage {
 
 /// One bake in progress.
 pub struct Job {
-    pub layers: Arc<Layers>,
+    /// The light gathered so far, as the tracer leaves it.
+    raw: Raw,
     pub quality: Quality,
     /// How long one tile should take. Short while a record is turning, so
     /// the bake never holds a frame up; longer when nothing else is moving.
@@ -92,6 +107,9 @@ pub struct Job {
     /// Offset of `layers` within the full frame, for a bake of one region.
     origin: [u32; 2],
     pose: ArmPose,
+    /// Whether the first surfaces have been noted yet. That comes before
+    /// any light is gathered, and is done once.
+    surveyed: bool,
     pass: u32,
     tile: usize,
     tiles: Vec<[u32; 4]>,
@@ -109,11 +127,12 @@ impl Job {
     /// Bake only `rect` of the frame, into layers of that size.
     pub fn region(gpu: &Gpu, _stage: &Stage, pose: ArmPose, quality: Quality, rect: [u32; 4]) -> Job {
         let mut job = Job {
-            layers: Arc::new(gpu.layers(rect[2], rect[3])),
+            raw: gpu.raw(rect[2], rect[3]),
             quality,
             tile_secs: 0.030,
             origin: [rect[0], rect[1]],
             pose,
+            surveyed: false,
             pass: 0,
             tile: 0,
             tiles: vec![],
@@ -127,7 +146,7 @@ impl Job {
 
     fn retile(&mut self) {
         self.tiles.clear();
-        let (w, h, t) = (self.layers.w, self.layers.h, self.tile_px);
+        let (w, h, t) = (self.raw.w, self.raw.h, self.tile_px);
         let mut y = 0;
         while y < h {
             let mut x = 0;
@@ -164,6 +183,26 @@ impl Job {
         self.pass * self.quality.spp
     }
 
+    /// The size of the picture being baked.
+    pub fn size(&self) -> (u32, u32) {
+        (self.raw.w, self.raw.h)
+    }
+
+    /// Turn the light gathered so far into a picture, in `into`. Worth
+    /// doing after any pass: it is the cleaning that makes an early pass
+    /// fit to be seen.
+    pub fn resolve(&self, gpu: &Gpu, stage: &Stage, into: &Layers) {
+        let tan = [stage.globals.cam_right[3], stage.globals.cam_up[3]];
+        gpu.resolve(&self.raw, self.samples(), tan, [stage.w, stage.h], self.origin, into);
+    }
+
+    /// The same, into layers of its own.
+    pub fn resolved(&self, gpu: &Gpu, stage: &Stage) -> Layers {
+        let layers = gpu.layers(self.raw.w, self.raw.h);
+        self.resolve(gpu, stage, &layers);
+        layers
+    }
+
     pub fn progress(&self) -> f32 {
         (self.pass as f32 + self.tile as f32 / self.tiles.len().max(1) as f32) / self.quality.passes as f32
     }
@@ -180,10 +219,26 @@ impl Job {
             g.arm_fwd = arm.to_cols_array();
             g.res[2] = self.origin[0] as f32;
             g.res[3] = self.origin[1] as f32;
-            g.counts[0] = self.seed.wrapping_add(self.pass.wrapping_mul(2654435761));
+            // The seed stays put from pass to pass: each pixel carries on
+            // down its own sequence from where the last pass left it.
+            g.counts[0] = self.seed;
             g.counts[1] = self.quality.spp;
+            g.opts[3] = (self.pass * self.quality.spp) as f32;
+            if !self.surveyed {
+                g.counts[1] = SURVEY;
+                gpu.trace_first(&stage.gpu_scene, &g, &self.raw, self.tiles[self.tile]);
+                self.tile += 1;
+                if self.tile == self.tiles.len() {
+                    self.tile = 0;
+                    self.surveyed = true;
+                }
+                if start.elapsed() >= budget {
+                    break;
+                }
+                continue;
+            }
             let before = Instant::now();
-            gpu.trace(&stage.gpu_scene, &g, &self.layers, self.pass, self.tiles[self.tile]);
+            gpu.trace(&stage.gpu_scene, &g, &self.raw, self.pass, self.tiles[self.tile]);
             self.pass_time += before.elapsed().as_secs_f32();
             self.tile += 1;
             if self.tile == self.tiles.len() {
@@ -192,7 +247,7 @@ impl Job {
                 finished_pass = true;
                 // Aim each tile at a few tens of milliseconds: long enough
                 // to be efficient, short enough that nothing else stutters.
-                let per_px = self.pass_time / (self.layers.w * self.layers.h) as f32;
+                let per_px = self.pass_time / (self.raw.w * self.raw.h) as f32;
                 self.pass_time = 0.0;
                 let want = ((self.tile_secs / per_px.max(1e-9)).sqrt() as u32).clamp(64, 512) / 32 * 32;
                 if want != self.tile_px && !self.done() {
@@ -214,19 +269,23 @@ pub fn bake_now(gpu: &Gpu, stage: &Stage, pose: ArmPose, quality: Quality) -> (A
     while !job.done() {
         job.step(gpu, stage, Duration::from_secs(3600));
     }
-    let bloom = gpu.bloom(&job.layers, stage.built.look.exposure);
-    (job.layers, bloom)
+    let layers = job.resolved(gpu, stage);
+    let bloom = gpu.bloom(&layers, stage.built.look.exposure);
+    (Arc::new(layers), bloom)
 }
 
 /// Develop finished layers into an image.
 #[allow(clippy::too_many_arguments)]
-pub fn develop_image(gpu: &Gpu, stage: &Stage, layers: &Layers, bloom: &Tex, label: &Tex, sleeve: &Tex, last: &Tex, angle: f32, samples: u32) -> Image {
+pub fn develop_image(gpu: &Gpu, stage: &Stage, layers: &Layers, bloom: &Tex, label: &Tex, sleeve: &Tex, last: &Tex, angle: f32) -> Image {
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let out = gpu.tex(layers.w, layers.h, format, "still");
+    let mut enc = gpu.encoder();
     gpu.develop(
+        &mut enc,
         &out.view,
         format,
-        &super::gpu::Frame { layers, bloom, label, sleeve, last, arm: None, angle, look: stage.built.look, fade: 1.0, grain_seed: 0.0, samples, clean: None },
+        &super::gpu::Frame { layers, bloom, label, sleeve, last, arm: None, angle, look: stage.built.look, fade: 1.0, grain_seed: 0.0 },
     );
+    gpu.submit(enc);
     gpu.read(&out)
 }

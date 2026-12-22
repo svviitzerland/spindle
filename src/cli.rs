@@ -196,7 +196,6 @@ struct Shot {
     bloom: Tex,
     art: Tex,
     last: Tex,
-    samples: u32,
 }
 
 impl Shot {
@@ -207,6 +206,13 @@ impl Shot {
         if let Some(e) = std::env::var("SPINDLE_EXPOSURE").ok().and_then(|v| v.parse::<f32>().ok()) {
             built.look.exposure += e;
         }
+        // Tuning hook: `SPINDLE_QUALITY=512x4` bakes that many passes of
+        // that many paths, for a reference to measure noise against with
+        // `scripts/noise.py`.
+        let q = std::env::var("SPINDLE_QUALITY")
+            .ok()
+            .and_then(|v| parse_size(&v))
+            .map_or(q, |(passes, spp)| Quality { passes, spp });
         let tris = built.fixed.tri.len() + built.arm.tri.len();
         let stage = Stage::new(gpu, built, size.0, size.1);
         let t1 = Instant::now();
@@ -222,12 +228,12 @@ impl Shot {
         }
         let art = gpu.art(&cover::cover(seed, 1024));
         let last = gpu.art(&cover::cover("low hours", 512));
-        Shot { stage, layers, bloom, art, last, samples: q.passes * q.spp }
+        Shot { stage, layers, bloom, art, last }
     }
 
     /// The picture with the record turned to `angle`.
     fn frame(&self, gpu: &Gpu, angle: f32) -> Image {
-        bake::develop_image(gpu, &self.stage, &self.layers, &self.bloom, &self.art, &self.art, &self.last, angle, self.samples)
+        bake::develop_image(gpu, &self.stage, &self.layers, &self.bloom, &self.art, &self.art, &self.last, angle)
     }
 
     /// The layer that says where album art shows in the picture.

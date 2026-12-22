@@ -7,7 +7,7 @@
 // that runs.
 
 struct Comp {
-    size: vec4f,     // width, height, held-state rect origin
+    size: vec4f,     // width, height; cleaning: tolerance, stride
     spin: vec4f,     // record angle, exposure, grain, vignette
     look: vec4f,     // contrast, saturation, bloom, fade in
     art: vec4f,      // art texture sizes: label, sleeve, last played; arm blend
@@ -87,30 +87,112 @@ fn art_colour(m: vec2f, spread: f32) -> vec3f {
     return textureSampleLevel(last_tex, smp, uv, lod).rgb;
 }
 
-struct Clean { base: vec3f, art: vec3f }
+// MARK: Cleaning a bake
+//
+// These run when a pass lands, not when a frame is drawn. `Gpu::resolve`
+// says what each is for; here `c.size.zw` is how far a neighbour may differ
+// and how far apart neighbours are, `c.rect` is the lens (tangent of half
+// the field of view, then where this target sits in the frame) and
+// `c.art.xy` is the size of the whole frame.
 
-// A bake that is still gathering light is speckled. Until it settles,
-// each pixel borrows from the neighbours that agree with it: wide and
-// forgiving at first, tighter with every pass, and a spark that agrees
-// with nobody is simply outvoted.
-fn clean(px: vec2i, u: vec4f) -> Clean {
+fn lum(v: vec3f) -> f32 { return dot(v, vec3f(0.2126, 0.7152, 0.0722)); }
+
+// What the first surface in each pixel was: which way it faces and how far
+// off it is, from the tracer, and which piece of album art it belongs to.
+@fragment
+fn fs_guide(in: VsOut) -> @location(0) vec4f {
+    let px = vec2i(floor(in.pos.xy));
+    let u = textureLoad(uv_tex, px, 0);
+    var key = 0.0;
+    if u.w > 1e-4 { key = u.w + 2.0 + 2.0 * floor(u.x / u.w * 0.5 + 0.25); }
+    return vec4f(textureLoad(sleeve_tex, px, 0).xyz, key);
+}
+
+// A pixel far brighter than every one of its neighbours is a stray spark,
+// not a surface: bounced light has nothing in it that small.
+@fragment
+fn fs_spark(in: VsOut) -> @location(0) vec4f {
+    let px = vec2i(floor(in.pos.xy));
+    let hi = vec2i(textureDimensions(bloom_tex)) - 1;
+    let v = textureLoad(bloom_tex, px, 0).rgb;
+    var most = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            if x == 0 && y == 0 { continue; }
+            let q = textureLoad(bloom_tex, clamp(px + vec2i(x, y), vec2i(0), hi), 0).rgb;
+            most = max(most, max(q.r, max(q.g, q.b)));
+        }
+    }
+    let own = max(v.r, max(v.g, v.b));
+    // Some pixel is always the brightest of its nine. Only one well clear
+    // of the rest is trimmed, or every bake would come out a little dark.
+    return vec4f(v * min(1.0, (2.5 * most + 1e-4) / max(own, 1e-8)), 1.0);
+}
+
+// Where a pixel's surface is, in the camera's own frame: across, up, away.
+fn place(px: vec2i, depth: f32) -> vec3f {
+    let q = (vec2f(px) + c.rect.zw + 0.5) / c.art.xy * 2.0 - 1.0;
+    return normalize(vec3f(q.x * c.rect.x, -q.y * c.rect.y, 1.0)) * depth;
+}
+
+fn facing(g: vec4f) -> vec3f {
+    return normalize(vec3f(g.xy, -sqrt(max(1.0 - dot(g.xy, g.xy), 0.0)) - 1e-4));
+}
+
+// One round of the wide filter over `bloom_tex`, guided by `sleeve_tex`.
+// Each round looks twice as far as the last and forgives half as much, so
+// the picture is smoothed at every scale and blurred at none: a neighbour
+// counts only if it lies on the same surface, faces the same way and is
+// lit about as brightly.
+@fragment
+fn fs_atrous(in: VsOut) -> @location(0) vec4f {
+    let px = vec2i(floor(in.pos.xy));
+    let dim = vec2i(textureDimensions(bloom_tex));
+    let stride = i32(c.size.w);
+    let own = textureLoad(bloom_tex, px, 0).rgb;
+    let g = textureLoad(sleeve_tex, px, 0);
+    let n = facing(g);
+    let p = place(px, g.z);
+    let l = lum(own);
+    // A surface seen edge on runs away quickly; allow for it.
+    let slack = g.z * (0.004 + 0.012 * (1.0 - abs(n.z))) * f32(stride) + 1e-4;
+    var sum = vec4f(own, 1.0);
+    for (var y = -2; y <= 2; y++) {
+        for (var x = -2; x <= 2; x++) {
+            if x == 0 && y == 0 { continue; }
+            let q = px + vec2i(x, y) * stride;
+            if any(q < vec2i(0)) || any(q >= dim) { continue; }
+            let gq = textureLoad(sleeve_tex, q, 0);
+            let v = textureLoad(bloom_tex, q, 0).rgb;
+            let kernel = (1.0 - abs(f32(x)) * 0.3) * (1.0 - abs(f32(y)) * 0.3);
+            let turn = pow(max(dot(n, facing(gq)), 0.0), 32.0);
+            let step = exp(-abs(dot(n, place(q, gq.z) - p)) / slack);
+            let same = exp(-abs(gq.w - g.w) * 12.0);
+            let lq = lum(v);
+            let lit = exp(-abs(lq - l) / (c.size.z * (max(l, lq) + 0.002)));
+            let w = kernel * turn * step * same * lit;
+            sum += vec4f(v * w, w);
+        }
+    }
+    return vec4f(sum.rgb / sum.w, 1.0);
+}
+
+// The light that must stay sharp is speckled too, though far less. Each
+// pixel borrows from the neighbours that agree with it: wide and forgiving
+// at first, tighter with every pass, and a spark that agrees with nobody
+// is simply outvoted.
+fn clean(px: vec2i, u: vec4f) -> vec3f {
     let hi = vec2i(textureDimensions(base_tex)) - 1;
     let stride = i32(c.size.w);
     var mb = vec3f(0);
-    var ma = vec3f(0);
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let q = clamp(px + vec2i(x, y) * stride, vec2i(0), hi);
-            mb += textureLoad(base_tex, q, 0).rgb;
-            ma += textureLoad(art_tex, q, 0).rgb;
+            mb += textureLoad(base_tex, clamp(px + vec2i(x, y) * stride, vec2i(0), hi), 0).rgb;
         }
     }
     mb /= 9.0;
-    ma /= 9.0;
     let tb = c.size.z * (dot(mb, vec3f(0.33)) + 0.004);
-    let ta = c.size.z * (dot(ma, vec3f(0.33)) + 0.004);
     var sb = vec4f(0);
-    var sa = vec4f(0);
     for (var y = -2; y <= 2; y++) {
         for (var x = -2; x <= 2; x++) {
             let q = clamp(px + vec2i(x, y) * stride, vec2i(0), hi);
@@ -122,30 +204,43 @@ fn clean(px: vec2i, u: vec4f) -> Clean {
             let db = b - mb;
             let wb = near * exp(-dot(db, db) / (tb * tb));
             sb += vec4f(b * wb, wb);
-            let a = textureLoad(art_tex, q, 0).rgb;
-            let da = a - ma;
-            let wa = near * exp(-dot(da, da) / (ta * ta));
-            sa += vec4f(a * wa, wa);
         }
     }
-    var o: Clean;
-    o.base = select(mb, sb.rgb / sb.w, sb.w > 1e-3);
-    o.art = select(ma, sa.rgb / sa.w, sa.w > 1e-3);
-    return o;
+    return select(mb, sb.rgb / sb.w, sb.w > 1e-3);
 }
 
-// The same, done once when a pass lands, so that a turning record does
-// not pay for it on every frame.
+// Put the picture back together: the sharp light, and the bounced light
+// with the colour of the surface it fell on.
 @fragment
-fn fs_clean_base(in: VsOut) -> @location(0) vec4f {
+fn fs_fold(in: VsOut) -> @location(0) vec4f {
     let px = vec2i(floor(in.pos.xy));
-    return vec4f(clean(px, textureLoad(uv_tex, px, 0)).base, 1.0);
+    var sharp = clean(px, textureLoad(uv_tex, px, 0));
+    // A lone pixel twice as bright as anything beside it is a spark. A
+    // real glint is softened by the lens and reaches its neighbours.
+    let hi = vec2i(textureDimensions(base_tex)) - 1;
+    var most = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            if x == 0 && y == 0 { continue; }
+            let q = textureLoad(base_tex, clamp(px + vec2i(x, y), vec2i(0), hi), 0).rgb;
+            most = max(most, max(q.r, max(q.g, q.b)));
+        }
+    }
+    let own = max(sharp.r, max(sharp.g, sharp.b));
+    sharp *= min(1.0, (2.0 * most + 0.01) / max(own, 1e-8));
+    let glow = textureLoad(bloom_tex, px, 0).rgb;
+    let tone = textureLoad(label_tex, px, 0).rgb;
+    return vec4f(sharp + glow * tone, 1.0);
 }
 
+// A patch laid over the picture it belongs to, soft at the edges.
+// `base_tex` is the picture, `bloom_tex` the patch, `c.rect` where it goes.
 @fragment
-fn fs_clean_art(in: VsOut) -> @location(0) vec4f {
-    let px = vec2i(floor(in.pos.xy));
-    return vec4f(clean(px, textureLoad(uv_tex, px, 0)).art, 1.0);
+fn fs_commit(in: VsOut) -> @location(0) vec4f {
+    let q = floor(in.pos.xy);
+    let edge = min(min(q.x, q.y), min(c.rect.z - q.x, c.rect.w - q.y));
+    let under = textureLoad(base_tex, vec2i(q + c.rect.xy), 0);
+    return mix(under, textureLoad(bloom_tex, vec2i(q), 0), smoothstep(0.0, 24.0, edge));
 }
 
 @fragment
@@ -154,12 +249,6 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     var base = textureLoad(base_tex, px, 0).rgb;
     var art = textureLoad(art_tex, px, 0).rgb;
     var u = textureLoad(uv_tex, px, 0);
-
-    if c.size.z > 0.0 {
-        let o = clean(px, u);
-        base = o.base;
-        art = o.art;
-    }
 
     // Where the tonearm is, a second small bake holds the arm in its
     // current place. Feathered at the edges so the patch cannot be seen.
@@ -188,8 +277,8 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     var col = agx(hdr);
     // Grain sits in the mid-tones and leaves the highlights clean.
     let n = hash(vec2f(px) + c.tint.w) + hash(vec2f(px) * 1.37 + 71.3 + c.tint.w) - 1.0;
-    let lum = dot(col, vec3f(0.2126, 0.7152, 0.0722));
-    col += n * c.spin.z * (0.35 + 0.65 * sqrt(clamp(lum, 0.0, 1.0))) * (1.0 - lum * 0.6);
+    let luma = lum(col);
+    col += n * c.spin.z * (0.35 + 0.65 * sqrt(clamp(luma, 0.0, 1.0))) * (1.0 - luma * 0.6);
     return vec4f(max(col, vec3f(0)) * c.look.w, 1.0);
 }
 
