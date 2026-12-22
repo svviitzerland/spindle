@@ -11,6 +11,9 @@ mod render;
 mod scene;
 mod support;
 
+#[global_allocator]
+static MEMORY: support::blocks::Blocks = support::blocks::Blocks;
+
 fn main() {
     // `spindle render`, `spindle icon` and friends finish here without ever
     // touching the window server. Anything else is the app itself.
