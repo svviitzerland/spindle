@@ -9,8 +9,6 @@
 //! never learn that you hit pause or scrubbed. Whichever app is actually
 //! playing wins, so there is nothing to configure.
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -35,6 +33,8 @@ use crate::support::json::Json;
 const POLL_INTERVAL: f64 = 2.0;
 /// Covers are shown a few centimetres across; anything larger is wasted.
 const ARTWORK_SIDE: u32 = 1024;
+/// How many lyric lookups are remembered before the list is started again.
+const REMEMBERED_LOOKUPS: usize = 256;
 /// The lyrics database asks clients to identify themselves.
 const USER_AGENT: &str = "Spindle (https://github.com/svviitzerland/spindle)";
 
@@ -105,15 +105,6 @@ impl NowPlaying {
             0.0
         }
     }
-}
-
-/// "3:48". Negative or absurd values collapse to a dash.
-pub fn timestamp(seconds: f64) -> String {
-    if !seconds.is_finite() || seconds < 0.0 || seconds >= 60.0 * 60.0 * 24.0 {
-        return "–:––".to_string();
-    }
-    let total = seconds.floor() as u64;
-    format!("{}:{:02}", total / 60, total % 60)
 }
 
 // Lyrics
@@ -193,7 +184,8 @@ impl Lyrics {
         Lyrics::new(lines, track_key)
     }
 
-    pub fn lines(&self) -> &[Line] {
+    #[cfg(test)]
+    fn lines(&self) -> &[Line] {
         &self.lines
     }
 
@@ -448,7 +440,7 @@ struct Worker {
     was_playing: Option<bool>,
     lookup: bool,
     /// One result per track, so a song is never looked up twice. "Nobody
-    /// has transcribed this" is a result too.
+    /// has transcribed this" is a result too; "the network was down" is not.
     looked_up: HashMap<String, Option<Lyrics>>,
 }
 
@@ -662,7 +654,18 @@ impl Worker {
         if let Some(hit) = self.looked_up.get(&key) {
             return hit.clone();
         }
-        let found = look_up(playing);
+        let found = match look_up(playing) {
+            Lookup::Found(lyrics) => Some(lyrics),
+            Lookup::Absent => None,
+            // Not an answer, so not remembered: the next time this record
+            // goes on, the network may be back.
+            Lookup::Failed => return None,
+        };
+        // A wallpaper runs for weeks. Starting over now and then costs one
+        // repeated request; never starting over costs memory for ever.
+        if self.looked_up.len() >= REMEMBERED_LOOKUPS {
+            self.looked_up.clear();
+        }
         self.looked_up.insert(key, found.clone());
         found
     }
@@ -757,13 +760,24 @@ fn download(url: &str) -> Option<Vec<u8>> {
         return None;
     }
     let output = Command::new("/usr/bin/curl")
-        .args(["-s", "-L", "-m", "8", "--proto", "=https", "--max-filesize", "33554432", "--"])
+        .args(["-s", "-L", "-m", "8", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "33554432", "--"])
         .arg(url)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
     (output.status.success() && !output.stdout.is_empty()).then_some(output.stdout)
+}
+
+/// How a lookup ended. The difference between the last two is whether it is
+/// worth asking again.
+#[derive(Debug, PartialEq)]
+enum Lookup {
+    Found(Lyrics),
+    /// The database answered, and has no words for this track.
+    Absent,
+    /// No usable answer: offline, a timeout, a server error.
+    Failed,
 }
 
 /// Look lyrics up by name.
@@ -781,11 +795,11 @@ fn download(url: &str) -> Option<Vec<u8>> {
 /// This is the one part of Spindle that sends anything anywhere. What leaves
 /// the machine is the title, artist, album and length of the track, which is
 /// enough to identify it.
-fn look_up(playing: &NowPlaying) -> Option<Lyrics> {
+fn look_up(playing: &NowPlaying) -> Lookup {
     let endpoint = prefs::lyrics_endpoint();
     if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
         log::warn("lyrics lookup: the endpoint is not an http address");
-        return None;
+        return Lookup::Failed;
     }
     let duration = if playing.duration.is_finite() { playing.duration.round().max(0.0) as u64 } else { 0 };
 
@@ -799,36 +813,39 @@ fn look_up(playing: &NowPlaying) -> Option<Lyrics> {
         .arg(&endpoint)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .output();
+    let Ok(output) = output else { return Lookup::Failed };
 
     // The status is the last line, after whatever the body was.
     let reply = String::from_utf8_lossy(&output.stdout);
-    let (body, status) = reply.rsplit_once('\n')?;
+    let Some((body, status)) = reply.rsplit_once('\n') else { return Lookup::Failed };
     match status.trim() {
-        "200" => {}
+        "200" => read_record(body, &playing.track_key()),
         // Nobody has transcribed this one.
-        "404" => return None,
+        "404" => Lookup::Absent,
         "000" => {
             log::warn("lyrics lookup failed: no reply");
-            return None;
+            Lookup::Failed
         }
         other => {
             log::warn(&format!("lyrics lookup: HTTP {other}"));
-            return None;
+            Lookup::Failed
         }
     }
+}
 
-    let record = Json::parse(body)?;
+/// What the database said about one track.
+fn read_record(body: &str, track_key: &str) -> Lookup {
+    let Some(record) = Json::parse(body) else { return Lookup::Failed };
     if record.bool("instrumental") == Some(true) {
-        return None;
+        return Lookup::Absent;
     }
-    let key = playing.track_key();
     // Timed lines whenever they exist; plain text is the fallback.
-    if let Some(lyrics) = record.str("syncedLyrics").and_then(|synced| Lyrics::from_lrc(synced, &key)) {
-        return Some(lyrics);
+    let synced = record.str("syncedLyrics").and_then(|synced| Lyrics::from_lrc(synced, track_key));
+    match synced.or_else(|| record.str("plainLyrics").and_then(|plain| Lyrics::from_text(plain, track_key))) {
+        Some(lyrics) => Lookup::Found(lyrics),
+        None => Lookup::Absent,
     }
-    record.str("plainLyrics").and_then(|plain| Lyrics::from_text(plain, &key))
 }
 
 // Pictures
@@ -972,14 +989,6 @@ mod tests {
     }
 
     #[test]
-    fn timestamps() {
-        assert_eq!(timestamp(228.9), "3:48");
-        assert_eq!(timestamp(0.0), "0:00");
-        assert_eq!(timestamp(-1.0), "–:––");
-        assert_eq!(timestamp(f64::NAN), "–:––");
-    }
-
-    #[test]
     fn comma_decimals() {
         assert_eq!(applescript_number("12,345"), Some(12.345));
         assert_eq!(applescript_number("200.5"), Some(200.5));
@@ -997,6 +1006,22 @@ mod tests {
         assert_eq!(lyrics.line_index(13.0, 0.0), 1);
         assert_eq!(lyrics.window(70.0, 0.0), (Some("second"), "refrain", Some("far")));
         assert!(Lyrics::from_lrc("nothing timed", "k").is_none());
+    }
+
+    #[test]
+    fn records() {
+        let timed = r#"{"instrumental":false,"plainLyrics":"one\ntwo","syncedLyrics":"[00:01.00] one\n[00:02.00] two"}"#;
+        let Lookup::Found(lyrics) = read_record(timed, "k") else { panic!("expected lyrics") };
+        assert!(lyrics.is_synced());
+        assert_eq!(lyrics.track_key(), "k");
+
+        let plain = r#"{"instrumental":false,"plainLyrics":"one\ntwo","syncedLyrics":null}"#;
+        assert!(matches!(read_record(plain, "k"), Lookup::Found(l) if !l.is_synced()));
+
+        assert_eq!(read_record(r#"{"instrumental":true,"plainLyrics":"la"}"#, "k"), Lookup::Absent);
+        assert_eq!(read_record(r#"{"plainLyrics":""}"#, "k"), Lookup::Absent);
+        // Half a reply is not the same as being told there is nothing.
+        assert_eq!(read_record("<html>bad gateway", "k"), Lookup::Failed);
     }
 
     #[test]
