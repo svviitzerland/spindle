@@ -2,13 +2,13 @@
 //! these subcommands exist so you can get a wallpaper out of it, or an
 //! icon, without launching anything.
 
-use crate::render::bake::{self, Quality, Stage};
-use crate::render::gpu::{Gpu, Image, Layers, Tex};
+use crate::render::bake::{self, Quality, Room, Stage};
+use crate::render::gpu::{Gpu, Image, Tex};
 use crate::scene::deck::ArmPose;
 use crate::scene::{self, cover, presets, pressing};
+use crate::support::textfit::{self, Ask, Fit};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 const USAGE: &str = "spindle: a turntable on your desktop
@@ -191,9 +191,8 @@ fn gpu() -> Result<Gpu, Failure> {
 /// A room baked and waiting to be developed, with the generated sleeve
 /// art a still stands in for the real cover with.
 struct Shot {
-    stage: Stage,
-    layers: Arc<Layers>,
-    bloom: Tex,
+    room: Room,
+    pose: ArmPose,
     art: Tex,
     last: Tex,
 }
@@ -201,10 +200,10 @@ struct Shot {
 impl Shot {
     fn bake(gpu: &Gpu, preset: &scene::Preset, press: &pressing::Pressing, size: (u32, u32), seed: &str, pose: ArmPose, q: Quality) -> Shot {
         let t0 = Instant::now();
-        let mut built = scene::build(preset, press);
         // Tuning hook: `SPINDLE_EXPOSURE=0.5` adds half a stop without a rebuild.
+        let mut preset = preset.clone();
         if let Some(e) = std::env::var("SPINDLE_EXPOSURE").ok().and_then(|v| v.parse::<f32>().ok()) {
-            built.look.exposure += e;
+            preset.look.exposure += e;
         }
         // Tuning hook: `SPINDLE_QUALITY=512x4` bakes that many passes of
         // that many paths, for a reference to measure noise against with
@@ -213,10 +212,10 @@ impl Shot {
             .ok()
             .and_then(|v| parse_size(&v))
             .map_or(q, |(passes, spp)| Quality { passes, spp });
-        let tris = built.fixed.tri.len() + built.arm.tri.len();
-        let stage = Stage::new(gpu, built, size.0, size.1);
+        let stage = Stage::new(gpu, &preset, press, size);
+        let tris = stage.built.fixed.tri.len() + stage.built.arm.tri.len();
         let t1 = Instant::now();
-        let (layers, bloom) = bake::bake_now(gpu, &stage, pose, q);
+        let room = bake::bake_now(gpu, &stage, &[pose], q);
         if std::env::var_os("SPINDLE_STATS").is_some() {
             let samples = size.0 as f64 * size.1 as f64 * (q.passes * q.spp) as f64;
             eprintln!(
@@ -228,17 +227,18 @@ impl Shot {
         }
         let art = gpu.art(&cover::cover(seed, 1024));
         let last = gpu.art(&cover::cover("low hours", 512));
-        Shot { stage, layers, bloom, art, last }
+        Shot { room, pose, art, last }
     }
 
     /// The picture with the record turned to `angle`.
     fn frame(&self, gpu: &Gpu, angle: f32) -> Image {
-        bake::develop_image(gpu, &self.stage, &self.layers, &self.bloom, &self.art, &self.art, &self.last, angle)
+        let size = (self.room.layers.w, self.room.layers.h);
+        bake::develop_image(gpu, &self.room, self.pose, [&self.art, &self.art, &self.last], angle, size)
     }
 
-    /// The layer that says where album art shows in the picture.
-    fn coverage(&self, gpu: &Gpu) -> Vec<u8> {
-        gpu.read_raw(&self.layers.uv, 8)
+    /// Where the app would set its text on a screen of so many points.
+    fn fit(&self, gpu: &Gpu, ask: &Ask) -> Fit {
+        textfit::fit(&bake::look_over(gpu, &self.room, self.pose), ask)
     }
 }
 
@@ -251,7 +251,7 @@ fn render(options: &Options) -> Result<(), Failure> {
         preset = scene::time::adjusted(preset, hour);
     }
     let progress = number::<f32>(options, "progress")?.unwrap_or(0.28);
-    let pose = if options.contains_key("parked") { ArmPose::Parked } else { ArmPose::Playing(progress) };
+    let pose = if options.contains_key("parked") { ArmPose::parked() } else { ArmPose::playing(progress) };
     let seed = options.get("seed").map(String::as_str).unwrap_or("spindle");
     let press = pressing(options)?;
     let q = quality(options)?;
@@ -269,7 +269,7 @@ fn render(options: &Options) -> Result<(), Failure> {
         for i in 0..frames {
             let img = shot.frame(&gpu, i as f32 / frames as f32 * std::f32::consts::TAU);
             if i == 0 && options.contains_key("text") {
-                describe_text(&img, &shot.coverage(&gpu), preset.lyrics);
+                describe_text(&shot, &gpu, preset.lyrics);
             }
             save(&img, &PathBuf::from(format!("{}-{i:03}.png", stem.display())))?;
         }
@@ -283,13 +283,11 @@ fn render(options: &Options) -> Result<(), Failure> {
 
 /// Print where the app would set its text on this picture, and in what
 /// colour, for anything that wants to draw the same captions on a still.
-fn describe_text(img: &Image, coverage: &[u8], want: scene::TextPlacement) {
+fn describe_text(shot: &Shot, gpu: &Gpu, want: scene::TextPlacement) {
     // Laid out as on a 1512 point wide display, whatever size the still is.
-    let (pw, ph): (f32, f32) = (1512.0, 1512.0 * img.h as f32 / img.w as f32);
-    let gutter = 40.0 / pw;
-    let block = ((pw * 0.34).clamp(300.0, 640.0) / pw, 128.0 / ph);
-    let caption = [gutter, 1.0 - (40.0 + 72.0) / ph, 0.2, 72.0 / ph];
-    let fit = crate::support::textfit::fit(img, coverage, block, gutter, want, caption);
+    let layers = &shot.room.layers;
+    let points = (1512.0, 1512.0 * layers.h as f32 / layers.w as f32);
+    let fit = shot.fit(gpu, &Ask::new(points, (0.0, 0.0), want));
     let align = match fit.place.align {
         scene::Align::Leading => "leading",
         scene::Align::Center => "center",
@@ -299,13 +297,13 @@ fn describe_text(img: &Image, coverage: &[u8], want: scene::TextPlacement) {
 }
 
 /// Draw bars where the app would set its text, in the colour it would use.
-fn mark_text(img: &mut Image, coverage: &[u8], want: scene::TextPlacement, screen: (u32, u32)) {
-    // The app lays text out in points; a retina display has two pixels to each.
+fn mark_text(img: &mut Image, shot: &Shot, gpu: &Gpu, want: scene::TextPlacement, screen: (u32, u32)) {
+    // The app lays text out in points; a retina display has two pixels to
+    // each. The Dock is taken to be at the bottom.
     let (pw, ph) = (screen.0 as f32 / 2.0, screen.1 as f32 / 2.0);
-    let gutter = 40.0 / pw;
-    let block = ((pw * 0.34).clamp(300.0, 640.0) / pw, 128.0 / ph);
-    let caption = [gutter, 1.0 - (40.0 + 72.0 + 70.0) / ph, 0.2, 72.0 / ph];
-    let fit = crate::support::textfit::fit(img, coverage, block, gutter, want, caption);
+    let ask = Ask::new((pw, ph), (0.0, 70.0), want);
+    let fit = shot.fit(gpu, &ask);
+    let (block, caption) = (ask.block(), ask.caption());
     let (w, h) = (img.w as f32, img.h as f32);
     let mut bar = |x: f32, y: f32, bw: f32, bh: f32, dark: bool, alpha: f32| {
         let v = if dark { 18.0 } else { 255.0 };
@@ -333,7 +331,7 @@ fn mark_text(img: &mut Image, coverage: &[u8], want: scene::TextPlacement, scree
         y += (size * 1.25 + 7.0) / ph;
     }
     for (i, (len, size, alpha)) in [(0.05, 10.0, 0.5), (0.16, 20.0, 0.94), (0.2, 14.0, 0.66)].into_iter().enumerate() {
-        bar(gutter, caption[1] + i as f32 * 24.0 / ph, len, size * 0.72 / ph, fit.caption_dark, alpha);
+        bar(caption[0], caption[1] + i as f32 * 24.0 / ph, len, size * 0.72 / ph, fit.caption_dark, alpha);
     }
 }
 
@@ -365,10 +363,10 @@ fn contact(options: &Options) -> Result<(), Failure> {
     let rows = (list.len() as u32).div_ceil(columns);
     let mut sheet = Image::solid(columns * tile_w + (columns + 1) * gap, rows * tile_h + (rows + 1) * gap, [20, 20, 20, 255]);
     for (i, preset) in list.iter().enumerate() {
-        let shot = Shot::bake(&gpu, preset, &press, (tile_w, tile_h), "spindle", ArmPose::Playing(0.28), q);
+        let shot = Shot::bake(&gpu, preset, &press, (tile_w, tile_h), "spindle", ArmPose::playing(0.28), q);
         let mut img = shot.frame(&gpu, 0.6);
         if mark {
-            mark_text(&mut img, &shot.coverage(&gpu), preset.lyrics, shape);
+            mark_text(&mut img, &shot, &gpu, preset.lyrics, shape);
         }
         let (x0, y0) = (gap + (i as u32 % columns) * (tile_w + gap), gap + (i as u32 / columns) * (tile_h + gap));
         for y in 0..tile_h {

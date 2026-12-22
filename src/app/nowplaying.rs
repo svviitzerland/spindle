@@ -4,10 +4,10 @@
 //! account, no OAuth redirect and no API key, and the data never leaves the
 //! machine. The cost is one permission prompt per app, the first time.
 //!
-//! The apps are polled rather than listened to, because their distributed
-//! notifications only fire on track change: without a poll the tonearm would
-//! never learn that you hit pause or scrubbed. Whichever app is actually
-//! playing wins, so there is nothing to configure.
+//! Both apps announce it when they start, stop or change track, and are
+//! asked about it the moment they do. They say nothing when you scrub, so
+//! they are also asked every few seconds. Whichever app is actually playing
+//! wins, so there is nothing to configure.
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
@@ -28,9 +28,11 @@ use crate::log;
 use crate::render::gpu::Image;
 use crate::support::json::Json;
 
-/// Music and Spotify only post a notification on track change, so pause,
-/// resume and scrub have to be polled for.
+/// How often the apps are asked, until told otherwise.
 const POLL_INTERVAL: f64 = 2.0;
+/// What Music and Spotify call it when they start, stop or change track.
+/// These go out to every app that cares to listen.
+pub const ANNOUNCEMENTS: [&str; 2] = ["com.apple.Music.playerInfo", "com.spotify.client.PlaybackStateChanged"];
 /// Covers are shown a few centimetres across; anything larger is wasted.
 const ARTWORK_SIDE: u32 = 1024;
 /// How many lyric lookups are remembered before the list is started again.
@@ -296,6 +298,15 @@ struct Shared {
     wake: Condvar,
     events: Mutex<Vec<Event>>,
     latest: Mutex<Option<NowPlaying>>,
+    /// Called whenever there is an event to collect.
+    nudge: fn(),
+}
+
+impl Shared {
+    fn tell(&self, event: Event) {
+        lock(&self.events).push(event);
+        (self.nudge)();
+    }
 }
 
 /// What the main thread has asked for since the worker last looked.
@@ -315,8 +326,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Monitor {
-    /// Start polling, every two seconds until told otherwise.
-    pub fn start() -> Monitor {
+    /// Start polling. `nudge` is called, on another thread, whenever there
+    /// is something to `drain`.
+    pub fn start(nudge: fn()) -> Monitor {
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 interval: POLL_INTERVAL,
@@ -329,6 +341,7 @@ impl Monitor {
             wake: Condvar::new(),
             events: Mutex::new(Vec::new()),
             latest: Mutex::new(None),
+            nudge,
         });
         let worker = shared.clone();
         let spawned = std::thread::Builder::new().name("spindle-nowplaying".to_string()).spawn(move || run(&worker));
@@ -354,6 +367,12 @@ impl Monitor {
     pub fn set_interval(&self, seconds: f64) {
         let seconds = if seconds.is_finite() { seconds.clamp(0.25, 3600.0) } else { POLL_INTERVAL };
         lock(&self.shared.control).interval = seconds;
+        self.shared.wake.notify_all();
+    }
+
+    /// Ask now rather than when the time comes.
+    pub fn look(&self) {
+        lock(&self.shared.control).poll_now = true;
         self.shared.wake.notify_all();
     }
 
@@ -526,15 +545,15 @@ impl Worker {
             self.was_playing = is_playing;
             // Each is sent as soon as it is known, so a slow cover or a slow
             // lookup does not hold back the news that the record changed.
-            lock(&shared.events).push(Event::Changed(playing.clone()));
+            shared.tell(Event::Changed(playing.clone()));
             let artwork = playing.as_ref().and_then(|p| self.read_artwork(p.source, shared));
-            lock(&shared.events).push(Event::Artwork(artwork));
+            shared.tell(Event::Artwork(artwork));
             let lyrics = playing.as_ref().and_then(|p| self.read_lyrics(p, shared));
-            lock(&shared.events).push(Event::Lyrics(lyrics));
+            shared.tell(Event::Lyrics(lyrics));
         } else if self.was_playing != is_playing {
             // Same record, but it started or stopped.
             self.was_playing = is_playing;
-            lock(&shared.events).push(Event::Changed(playing));
+            shared.tell(Event::Changed(playing));
         }
     }
 
@@ -708,7 +727,7 @@ impl Worker {
         if error.is_denial() {
             if self.denied.insert(source) {
                 log::warn(&format!("automation denied for {}: {}", source.display_name(), error.describe()));
-                lock(&shared.events).push(Event::Denied(source));
+                shared.tell(Event::Denied(source));
             }
         } else {
             log::warn(&format!("{}: {}", source.display_name(), error.describe()));
@@ -1104,7 +1123,7 @@ mod tests {
         if SOURCES.into_iter().any(is_running) {
             return;
         }
-        let monitor = Monitor::start();
+        let monitor = Monitor::start(|| {});
         monitor.set_interval(30.0);
         std::thread::sleep(Duration::from_millis(600));
         let first = monitor.drain();

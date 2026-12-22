@@ -15,6 +15,10 @@
 // surface and writes down what it found there: `tone`, the colour that was
 // left out of `glow`, and `guide`, how the surface faces and how far off
 // it is, so that the blur knows where one surface ends and the next begins.
+//
+// All of that is the room without its tonearm. The arm moves, so it is
+// traced apart, in the few places `arm.rs` calls keys: `fs_own` for what it
+// looks like, and `fs_shade` for what it does to everything round it.
 
 struct Light {
     pos: vec4f,    // xyz, kind: 0 sun, 1 rectangle, 2 sphere
@@ -36,7 +40,6 @@ struct Globals {
     lights: array<Light, 6>,
 }
 
-struct Node { lo: vec3f, first: u32, hi: vec3f, count: u32 }
 struct Tri { p0: vec3f, mat: u32, e1: vec3f, a: f32, e2: vec3f, b: f32 }
 struct Attr { n0: vec3f, u0: f32, n1: vec3f, v0: f32, n2: vec3f, u1: f32, v1: f32, u2: f32, v2: f32, p: f32 }
 struct Mat {
@@ -48,7 +51,6 @@ struct Mat {
 }
 
 @group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var<storage, read> nodes: array<Node>;
 @group(0) @binding(2) var<storage, read> tris: array<Tri>;
 @group(0) @binding(3) var<storage, read> attrs: array<Attr>;
 @group(0) @binding(4) var<storage, read> mats: array<Mat>;
@@ -157,99 +159,24 @@ fn fbm3(p: vec3f) -> f32 {
     return s;
 }
 
-// MARK: Intersection
+// MARK: Hits
+//
+// Finding what a ray runs into is done one of two ways, by `trace` and
+// `blocked` in `query.wgsl`, where the GPU has hardware for it, or in
+// `walk.wgsl`, where it does not. One of the two is joined to this file
+// before it is compiled.
 
 struct Hit { t: f32, tri: u32, u: f32, v: f32, arm: bool }
 
+// What thin cloth and paper in the way of the last shadow ray left of it.
 var<private> shadow_tint: vec3f;
 
-fn box_t(n: Node, ro: vec3f, inv: vec3f, tmax: f32) -> f32 {
-    let a = (n.lo - ro) * inv;
-    let b = (n.hi - ro) * inv;
-    let lo = min(a, b);
-    let hi = max(a, b);
-    let near = max(max(lo.x, lo.y), max(lo.z, 0.0));
-    let far = min(min(hi.x, hi.y), min(hi.z, tmax));
-    return select(1e30, near, near <= far);
-}
-
-// Walks one tree. With `any` set it stops at the first thing in the way,
-// which is all a shadow ray needs to know.
-fn walk(root: u32, ro: vec3f, rd: vec3f, any: bool, h: ptr<function, Hit>) -> bool {
-    let inv = 1.0 / rd;
-    var stack: array<u32, 28>;
-    var sp = 0;
-    var node = root;
-    var found = false;
-    if box_t(nodes[root], ro, inv, (*h).t) >= 1e30 { return false; }
-    loop {
-        let n = nodes[node];
-        if n.count > 0u {
-            for (var i = n.first; i < n.first + n.count; i++) {
-                let tr = tris[i];
-                let pv = cross(rd, tr.e2);
-                let det = dot(tr.e1, pv);
-                if abs(det) < 1e-12 { continue; }
-                let idet = 1.0 / det;
-                let tv = ro - tr.p0;
-                let u = dot(tv, pv) * idet;
-                if u < 0.0 || u > 1.0 { continue; }
-                let qv = cross(tv, tr.e1);
-                let v = dot(rd, qv) * idet;
-                if v < 0.0 || u + v > 1.0 { continue; }
-                let t = dot(tr.e2, qv) * idet;
-                if t > EPS && t < (*h).t {
-                    // Thin cloth and paper tint a shadow rather than cast one.
-                    if any && tr.a > 0.5 {
-                        shadow_tint *= mats[tr.mat].p.xyz;
-                        continue;
-                    }
-                    (*h).t = t; (*h).tri = i; (*h).u = u; (*h).v = v;
-                    found = true;
-                    if any { return true; }
-                }
-            }
-            if sp == 0 { break; }
-            sp--;
-            node = stack[sp];
-            continue;
-        }
-        let tl = box_t(nodes[n.first], ro, inv, (*h).t);
-        let tr2 = box_t(nodes[n.first + 1u], ro, inv, (*h).t);
-        if tl < 1e30 && tr2 < 1e30 {
-            if tl < tr2 { stack[sp] = n.first + 1u; node = n.first; }
-            else { stack[sp] = n.first; node = n.first + 1u; }
-            sp++;
-        } else if tl < 1e30 {
-            node = n.first;
-        } else if tr2 < 1e30 {
-            node = n.first + 1u;
-        } else {
-            if sp == 0 { break; }
-            sp--;
-            node = stack[sp];
-        }
-    }
-    return found;
-}
-
-fn trace(ro: vec3f, rd: vec3f, tmax: f32) -> Hit {
-    var h = Hit(tmax, 0u, 0.0, 0.0, false);
-    walk(0u, ro, rd, false, &h);
-    let aro = (g.arm_inv * vec4f(ro, 1.0)).xyz;
-    let ard = (g.arm_inv * vec4f(rd, 0.0)).xyz;
-    if walk(g.counts.w, aro, ard, false, &h) { h.arm = true; }
-    return h;
-}
-
-fn blocked(ro: vec3f, rd: vec3f, tmax: f32) -> bool {
-    shadow_tint = vec3f(1.0);
-    var h = Hit(tmax, 0u, 0.0, 0.0, false);
-    if walk(0u, ro, rd, true, &h) { return true; }
-    let aro = (g.arm_inv * vec4f(ro, 1.0)).xyz;
-    let ard = (g.arm_inv * vec4f(rd, 0.0)).xyz;
-    return walk(g.counts.w, aro, ard, true, &h);
-}
+// Whether the tonearm is in the room for the path being followed, and
+// whether it had any part in it: was hit, or stood in the way of a light.
+var<private> arm_there: bool;
+var<private> arm_met: bool;
+// Whether the arm itself is what is wanted, and not the room round it.
+var<private> arm_wanted: bool;
 
 // MARK: Surfaces
 
@@ -654,15 +581,25 @@ struct Sample {
     base: vec3f,
     glow: vec3f,
     art: vec3f,
+    tone: vec3f,   // the colour left out of `glow`
     slot: i32,
     uv: vec2f,
+    wanted: bool,  // whether the path set out from what was asked for
+}
+
+// All of a path's light in one, with a plain grey standing in for the art.
+fn total(s: Sample) -> vec3f { return s.base + s.glow * s.tone + s.art * 0.5; }
+
+fn sound(s: Sample) -> bool {
+    return all(s.base == s.base) && all(s.art == s.art) && all(s.glow == s.glow);
 }
 
 fn pow_heur(a: f32, b: f32) -> f32 { return a * a / max(a * a + b * b, 1e-20); }
 
 fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
     var out: Sample;
-    out.base = vec3f(0); out.glow = vec3f(0); out.art = vec3f(0); out.slot = -1;
+    out.base = vec3f(0); out.glow = vec3f(0); out.art = vec3f(0); out.tone = vec3f(0);
+    out.slot = -1; out.wanted = true;
     var ro = ro_in;
     var rd = rd_in;
     var thr = vec3f(1.0);
@@ -684,9 +621,17 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
         // Every bounce starts at a fixed place in the sequence, so that a
         // decision is always paired with the same one in other samples.
         dim = 4u + u32(depth) * 12u;
-        var h = trace(ro, rd, 1e9);
+        // The arm hides something else in every place it is in, and is
+        // hidden by something else. So the eye is shown one or the other,
+        // the arm or the room, as if nothing were in front of it.
+        let eye = depth == 0;
+        let h = trace(ro, rd, !(eye && arm_wanted), select(arm_there, arm_wanted, eye));
         var li: i32;
         let tl = hit_lights(ro, rd, h.t, &li);
+        if eye && arm_wanted && (!h.arm || li >= 0) {
+            out.wanted = false;
+            break;
+        }
         if li >= 0 {
             var w = 1.0;
             if last_pdf > 0.0 { w = pow_heur(last_pdf, light_pdf(li, last_p, rd, tl)); }
@@ -732,6 +677,7 @@ fn path(ro_in: vec3f, rd_in: vec3f) -> Sample {
         // Art seen second-hand, in a reflection or as bounced colour, has
         // to make do with a stand-in.
         let albedo = s.albedo;
+        if depth == 0 { out.tone = albedo; }
 
         // Light arriving straight from each source.
         // The first surface is lit by every source; after that one stands in
@@ -924,7 +870,7 @@ fn fs(in: VsOut) -> FsOut {
     for (var i = 0; i < spp; i++) {
         let ray = lens_ray(px, first + u32(i));
         let s = path(ray.ro, ray.rd);
-        if any(s.base != s.base) || any(s.art != s.art) || any(s.glow != s.glow) { continue; }
+        if !sound(s) { continue; }
         base += s.base;
         glow += s.glow;
         if s.slot >= 0 {
@@ -946,17 +892,19 @@ fn fs(in: VsOut) -> FsOut {
     let inv = 1.0 / f32(spp);
     var o: FsOut;
     o.base = vec4f(base * inv, 1.0);
-    o.art = vec4f(irr[k] * inv, 1.0);
     o.glow = vec4f(glow * inv, 1.0);
     let c = cnt[k] * inv;
+    o.art = vec4f(irr[k] * inv, f32(k) * c);
     var mean = vec2f(0);
     var spread = 0.0;
     if cnt[k] > 0.0 {
         mean = su[k].xy / cnt[k];
         spread = max(su[k].z / cnt[k] - dot(mean, mean), 0.0);
     }
-    // Weighted by coverage so later passes average correctly.
-    o.uv = vec4f((mean + vec2f(f32(k) * 2.0, 0.0)) * c, spread * c, c);
+    // Weighted by coverage so later passes average correctly. Half floats
+    // are finest near zero, so a place on a cover is counted from its
+    // middle; but they do run out, so the spread is written large.
+    o.uv = vec4f((mean - 0.5) * c, spread * 256.0 * c, c);
     return o;
 }
 
@@ -964,7 +912,10 @@ fn fs(in: VsOut) -> FsOut {
 
 struct FirstOut {
     @location(0) tone: vec4f,
-    @location(1) guide: vec4f,   // facing across and up the frame, distance
+    // Facing across and up the frame, how far off it is, and what it is made
+    // of. Distance is from the plane in focus: a half float holds a small
+    // number far more finely than a large one.
+    @location(1) guide: vec4f,
 }
 
 // The same rays as `fs` sends, followed only as far as the first thing
@@ -975,23 +926,19 @@ fn fs_first(in: VsOut) -> FirstOut {
     rng = pcg(u32(px.x) + pcg(u32(px.y) + pcg(g.counts.x)));
     let spp = i32(g.counts.y);
     var tone = vec3f(0);
-    var guide = vec3f(0);
+    var guide = vec4f(0);
     for (var i = 0; i < spp; i++) {
         let ray = lens_ray(px, u32(i));
-        var h = trace(ray.ro, ray.rd, 1e9);
+        var h = trace(ray.ro, ray.rd, true, false);
         var li: i32;
         let tl = hit_lights(ray.ro, ray.rd, h.t, &li);
-        if li >= 0 { guide.z += tl; continue; }
+        if li >= 0 { guide += vec4f(0.0, 0.0, tl - g.cam_fwd.w, -1.0); continue; }
         if h.t >= 1e9 { continue; }
         let tr = tris[h.tri];
         let at = attrs[h.tri];
         let w0 = 1.0 - h.u - h.v;
         var ns = normalize(at.n0 * w0 + at.n1 * h.u + at.n2 * h.v);
         var ng = normalize(cross(tr.e1, tr.e2));
-        if h.arm {
-            ns = normalize((g.arm_fwd * vec4f(ns, 0.0)).xyz);
-            ng = normalize((g.arm_fwd * vec4f(ng, 0.0)).xyz);
-        }
         let uv = vec2f(at.u0, at.v0) * w0 + vec2f(at.u1, at.v1) * h.u + vec2f(at.u2, at.v2) * h.v;
         if dot(ng, ray.rd) > 0.0 { ng = -ng; }
         if dot(ns, ng) < 0.0 { ns = -ns; }
@@ -1000,11 +947,72 @@ fn fs_first(in: VsOut) -> FirstOut {
         if s.art < 0 { tone += s.albedo; }
         // The smooth normal, not the bumped one: orange peel on a wall is
         // not an edge.
-        guide += vec3f(dot(ns, g.cam_right.xyz), dot(ns, g.cam_up.xyz), h.t);
+        guide += vec4f(dot(ns, g.cam_right.xyz), dot(ns, g.cam_up.xyz), h.t - g.cam_fwd.w, f32(tr.mat));
     }
     let inv = 1.0 / f32(spp);
     var o: FirstOut;
     o.tone = vec4f(tone * inv, 1.0);
-    o.guide = vec4f(guide * inv, 1.0);
+    o.guide = guide * inv;
+    return o;
+}
+
+// MARK: The arm
+
+// The arm by itself: the light that comes off it, and how much of the pixel
+// it fills.
+@fragment
+fn fs_own(in: VsOut) -> @location(0) vec4f {
+    let px = floor(in.pos.xy) + g.res.zw;
+    rng = pcg(u32(px.x) + pcg(u32(px.y) + pcg(g.counts.x)));
+    let spp = i32(g.counts.y);
+    arm_there = true;
+    arm_wanted = true;
+    var own = vec4f(0);
+    for (var i = 0; i < spp; i++) {
+        let ray = lens_ray(px, u32(g.opts.w) + u32(i));
+        let s = path(ray.ro, ray.rd);
+        if s.wanted && sound(s) { own += vec4f(total(s), 1.0); }
+    }
+    return own / f32(spp);
+}
+
+struct ShadeOut { @location(0) there: vec4f, @location(1) gone: vec4f }
+
+// The room behind the arm, with the arm there and with it gone. The two are
+// followed along the same paths, so wherever the arm has no part in things
+// they agree exactly, however noisy each may be, and only paths that did
+// meet the arm have to be followed twice.
+@fragment
+fn fs_shade(in: VsOut) -> ShadeOut {
+    let px = floor(in.pos.xy) + g.res.zw;
+    rng = pcg(u32(px.x) + pcg(u32(px.y) + pcg(g.counts.x)));
+    let spp = i32(g.counts.y);
+    arm_wanted = false;
+    var o: ShadeOut;
+    o.there = vec4f(0);
+    o.gone = vec4f(0);
+    for (var i = 0; i < spp; i++) {
+        let ray = lens_ray(px, u32(g.opts.w) + u32(i));
+        arm_there = true;
+        arm_met = false;
+        var there = vec3f(0);
+        var gone = vec3f(0);
+        var good = true;
+        // Twice round at most, and not the same thing written out twice:
+        // it makes for half the work for Metal's compiler.
+        for (var again = 0; again < 2; again++) {
+            let s = path(ray.ro, ray.rd);
+            good = good && sound(s);
+            gone = total(s);
+            if again == 0 { there = gone; }
+            if !arm_met { break; }
+            arm_there = false;
+        }
+        if !good { continue; }
+        o.there += vec4f(there, 1.0);
+        o.gone += vec4f(gone, 1.0);
+    }
+    o.there /= f32(spp);
+    o.gone /= f32(spp);
     return o;
 }

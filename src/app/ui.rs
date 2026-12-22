@@ -27,7 +27,7 @@ use objc2_foundation::{NSBundle, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString
 
 use super::nowplaying::{NowPlaying, Source};
 use super::{prefs, thumbs};
-use crate::render::gpu::Image;
+use crate::render::gpu::{Gpu, Image};
 use crate::scene::{presets, pressing};
 
 /// Something the user asked for.
@@ -200,10 +200,13 @@ pub struct Ui {
     state: RefCell<State>,
     /// Pictures of the scenes, as they arrive from the thread drawing them.
     thumbs: RefCell<Option<Receiver<(String, PathBuf)>>>,
+    gpu: Arc<Gpu>,
+    /// Has `poll` called, soon.
+    nudge: fn(),
 }
 
 impl Ui {
-    pub fn new(mtm: MainThreadMarker, on_action: fn(Action)) -> Ui {
+    pub fn new(mtm: MainThreadMarker, gpu: Arc<Gpu>, on_action: fn(Action), nudge: fn()) -> Ui {
         let target = Target::new(mtm, on_action);
 
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -249,6 +252,8 @@ impl Ui {
             settings: RefCell::new(None),
             state: RefCell::new(State { active_scene: prefs::active_scene_id(), playing: None, cover: None, denied: None }),
             thumbs: RefCell::new(None),
+            gpu,
+            nudge,
         };
         ui.tick(&ui.state.borrow().active_scene);
         ui
@@ -276,7 +281,7 @@ impl Ui {
             // The gallery shows each room as it really looks, which means
             // drawing it. That happens once, off to one side, and the
             // pictures are kept for next time.
-            *self.thumbs.borrow_mut() = Some(thumbs::start());
+            *self.thumbs.borrow_mut() = Some(thumbs::start(self.gpu.clone(), self.nudge));
         }
         settings.sync(self.mtm, &self.state.borrow(), &self.target);
         if fresh {

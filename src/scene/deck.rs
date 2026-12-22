@@ -37,8 +37,10 @@ pub const PIVOT: Vec2 = Vec2::new(0.157, -0.122);
 pub const PARK_R: f32 = RECORD_R + 0.055;
 pub const LEAD_IN_R: f32 = 0.1430;
 pub const RUN_OUT_R: f32 = 0.0580;
-/// How far the cueing lever tips the arm, in radians.
+/// How far the arm is tipped up lying in its cradle, in radians.
 pub const LIFT: f32 = 0.030;
+/// And how far it is raised to swing clear of the cradle and the record.
+pub const RAISED: f32 = 0.052;
 
 /// Solve the pivot angle that lands the stylus `radius` from the spindle.
 ///
@@ -52,23 +54,28 @@ pub fn arm_yaw(radius: f32) -> f32 {
     (-d.x).atan2(-d.y) + c.clamp(-1.0, 1.0).acos()
 }
 
-/// Where the arm is: resting in its cradle, or in the groove some fraction
-/// of the way through a side.
+/// Where the arm is: how far round it has swung, and how far it is tipped
+/// up off the record. Radians, both.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ArmPose {
-    Parked,
-    Playing(f32),
+pub struct ArmPose {
+    pub yaw: f32,
+    pub lift: f32,
 }
 
 impl ArmPose {
+    /// Resting in its cradle.
+    pub fn parked() -> ArmPose {
+        ArmPose { yaw: arm_yaw(PARK_R), lift: LIFT }
+    }
+
+    /// In the groove, some fraction of the way through a side.
+    pub fn playing(t: f32) -> ArmPose {
+        let r = LEAD_IN_R - t.clamp(0.0, 1.0) * (LEAD_IN_R - RUN_OUT_R);
+        ArmPose { yaw: arm_yaw(r), lift: 0.0 }
+    }
+
     pub fn local(self) -> Mat4 {
-        match self {
-            ArmPose::Parked => rot_y(arm_yaw(PARK_R)) * rot_x(LIFT),
-            ArmPose::Playing(t) => {
-                let r = LEAD_IN_R - t.clamp(0.0, 1.0) * (LEAD_IN_R - RUN_OUT_R);
-                rot_y(arm_yaw(r))
-            }
-        }
+        rot_y(self.yaw) * rot_x(self.lift)
     }
 }
 
@@ -101,7 +108,7 @@ impl Deck {
     /// the part of the picture it can change is known in advance.
     pub fn arm_reach(&self) -> Vec<Vec3> {
         let mut pts = vec![];
-        for pose in [ArmPose::Parked, ArmPose::Playing(0.0), ArmPose::Playing(1.0)] {
+        for pose in [ArmPose::parked(), ArmPose::playing(0.0), ArmPose::playing(1.0)] {
             let m = self.arm_matrix(pose);
             for z in [0.085, -0.255] {
                 for x in [-0.03, 0.03] {

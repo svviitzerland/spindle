@@ -117,32 +117,47 @@ impl Packed {
         }
 
         for &i in &order {
-            let t = mesh.tri[i as usize];
-            let (a, b, c) = (mesh.pos[t[0] as usize], mesh.pos[t[1] as usize], mesh.pos[t[2] as usize]);
-            self.tris.push(Tri {
-                p0: a.into(),
-                mat: mesh.mat[i as usize],
-                e1: (b - a).into(),
-                _a: if filters[mesh.mat[i as usize] as usize] { 1.0 } else { 0.0 },
-                e2: (c - a).into(),
-                _b: 0.0,
-            });
-            let (n0, n1, n2) = (mesh.nrm[t[0] as usize], mesh.nrm[t[1] as usize], mesh.nrm[t[2] as usize]);
-            let (t0, t1, t2) = (mesh.uv[t[0] as usize], mesh.uv[t[1] as usize], mesh.uv[t[2] as usize]);
-            self.attrs.push(Attr {
-                n0: n0.into(),
-                u0: t0.x,
-                n1: n1.into(),
-                v0: t0.y,
-                n2: n2.into(),
-                u1: t1.x,
-                v1: t1.y,
-                u2: t2.x,
-                v2: t2.y,
-                _p: 0.0,
-            });
+            self.triangle(mesh, i as usize, filters);
         }
         root
+    }
+
+    /// Add those triangles of a mesh whose material `wanted` picks, with no
+    /// tree over them, and return where they start and how many there are.
+    /// It is all the GPU needs when it builds a tree of its own.
+    pub fn list(&mut self, mesh: &Mesh, filters: &[bool], wanted: impl Fn(u32) -> bool) -> (u32, u32) {
+        let start = self.tris.len();
+        for i in (0..mesh.tri.len()).filter(|&i| wanted(mesh.mat[i])) {
+            self.triangle(mesh, i, filters);
+        }
+        (start as u32, (self.tris.len() - start) as u32)
+    }
+
+    fn triangle(&mut self, mesh: &Mesh, i: usize, filters: &[bool]) {
+        let t = mesh.tri[i];
+        let (a, b, c) = (mesh.pos[t[0] as usize], mesh.pos[t[1] as usize], mesh.pos[t[2] as usize]);
+        self.tris.push(Tri {
+            p0: a.into(),
+            mat: mesh.mat[i],
+            e1: (b - a).into(),
+            _a: if filters[mesh.mat[i] as usize] { 1.0 } else { 0.0 },
+            e2: (c - a).into(),
+            _b: 0.0,
+        });
+        let (n0, n1, n2) = (mesh.nrm[t[0] as usize], mesh.nrm[t[1] as usize], mesh.nrm[t[2] as usize]);
+        let (t0, t1, t2) = (mesh.uv[t[0] as usize], mesh.uv[t[1] as usize], mesh.uv[t[2] as usize]);
+        self.attrs.push(Attr {
+            n0: n0.into(),
+            u0: t0.x,
+            n1: n1.into(),
+            v0: t0.y,
+            n2: n2.into(),
+            u1: t1.x,
+            v1: t1.y,
+            u2: t2.x,
+            v2: t2.y,
+            _p: 0.0,
+        });
     }
 }
 

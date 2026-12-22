@@ -134,6 +134,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
+ "libc",
  "objc2",
 ]
 
@@ -670,11 +672,13 @@ version = "0.2.0"
 dependencies = [
  "block2",
  "bytemuck",
+ "dispatch2",
  "glam",
  "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "objc2-metal",
  "objc2-quartz-core",
  "png",
  "pollster",

@@ -1,9 +1,14 @@
-//! One display's wallpaper: a window under the desktop icons, the room baked
-//! for it, and the captions printed over the picture.
+//! One display's wallpaper: a window under the desktop icons, the room that
+//! hangs in it, and the captions printed over the picture.
+//!
+//! Most of a room never changes from one frame to the next, so there are two
+//! panes. The whole picture is drawn only when something has happened to it:
+//! the arm has moved, or one picture is giving way to another. While all
+//! that moves is the record, all that is drawn is a small pane laid exactly
+//! over it.
 
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -13,32 +18,25 @@ use objc2_app_kit::{
     NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-use objc2_quartz_core::CAMetalLayer;
+use objc2_quartz_core::{CAMetalLayer, CATransaction};
 
-use crate::render::bake::{Job, Quality, Stage};
-use crate::render::cache;
-use crate::render::gpu::{Frame, Gpu, Layers, Look, Tex};
+use super::darkroom::{Print, What};
+use crate::render::arm::{self, Live};
+use crate::render::bake::Room;
+use crate::render::gpu::{Frame, Gpu, Tex};
 use crate::scene::deck::ArmPose;
 use crate::scene::{Align, TextPlacement};
-use crate::support::textfit;
+use crate::support::textfit::{self, Ask, Fit, Survey};
 
-/// A whole room: 128 paths a pixel. With the bounced light cleaned
-/// separately that leaves less noise than 160 did before, in rather less
-/// time; `scripts/noise.py` is how that was measured.
-pub const FINISHED: Quality = Quality { passes: 32, spp: 4 };
-/// A bake is speckled until it has had this many passes, and a speckled
-/// room is worse than a short wait: the old picture stays up until then.
-const PRESENTABLE: u32 = 8;
-/// Once a room is on screen it is cleaned and shown again every so many
-/// passes, not every one: cleaning costs about as much as a pass does.
-const REFRESH: u32 = 4;
-/// The arm in a new place.
-const PATCH: Quality = Quality { passes: 32, spp: 4 };
 /// A retina panel has more pixels than a soft-focus room has detail. Past
 /// this the bake is scaled up to fit, which costs nothing anyone can see
-/// and saves most of a minute.
+/// and saves a good deal of light. Covers and the arm's edges are drawn at
+/// the size of the screen whatever this is.
 const LONG_EDGE: f32 = 2560.0;
-const DEVELOPED: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// How far the stylus may be from where it was last drawn, in pixels of the
+/// screen, before the arm is drawn again. In the groove it takes about a
+/// third of a second to go this far.
+const NUDGE: f32 = 0.5;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -46,81 +44,113 @@ extern "C" {
 }
 const DESKTOP_ICON_LEVEL_KEY: i32 = 18;
 
-/// The album art in play, shared by every display.
-pub struct Art {
+/// The turntable at one moment, which every display shows alike.
+pub struct Deck {
     pub label: Arc<Tex>,
     pub sleeve: Arc<Tex>,
+    /// The cover of the record before this one, in the stack beside the deck.
     pub last: Arc<Tex>,
+    /// How far round the record is.
+    pub angle: f32,
+    /// How far it turns while the shutter is open: nothing, if it is still.
+    pub shutter: f32,
+    pub pose: ArmPose,
+    /// Whether the arm is on its way somewhere.
+    pub swinging: bool,
 }
 
-/// The tonearm somewhere new, baked over just the part of the frame it
-/// can reach and dissolved in once it is ready.
-struct Patch {
-    /// The bake, until it is done.
-    job: Option<Job>,
-    layers: Arc<Layers>,
-    rect: [u32; 4],
-    pose: ArmPose,
-    blend: f32,
-    /// Baked ahead of need: kept for later, not shown now.
-    spare: bool,
+/// Something to draw on: the whole screen, or a part of it.
+struct Pane {
+    layer: Retained<CAMetalLayer>,
+    surface: wgpu::Surface<'static>,
+    /// Where it is on the screen, in pixels from the top left.
+    at: [u32; 4],
+    /// Frames that may be waiting to be shown. Each costs a picture's worth
+    /// of memory, and saves a stutter when the GPU is busy.
+    spare: u32,
+}
+
+impl Pane {
+    fn new(gpu: &Gpu, scale: f64, spare: u32) -> Result<Pane, String> {
+        let layer = CAMetalLayer::new();
+        layer.setContentsScale(scale);
+        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut c_void);
+        // SAFETY: the layer is kept for as long as the surface is.
+        let surface = unsafe { gpu.instance.create_surface_unsafe(target) }.map_err(|e| e.to_string())?;
+        Ok(Pane { layer, surface, at: [0, 0, 1, 1], spare })
+    }
+
+    fn configure(&self, gpu: &Gpu, format: wgpu::TextureFormat) {
+        let [_, _, w, h] = self.at;
+        let Some(mut config) = self.surface.get_default_config(&gpu.adapter, w, h) else { return };
+        config.format = format;
+        config.present_mode = wgpu::PresentMode::Fifo;
+        config.desired_maximum_frame_latency = self.spare;
+        self.surface.configure(&gpu.device, &config);
+    }
+
+    /// The next frame to draw on, unless this is not a good time.
+    fn next(&self, gpu: &Gpu, format: wgpu::TextureFormat) -> Option<wgpu::SurfaceTexture> {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.configure(gpu, format);
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The room on the wall.
+struct Hung {
+    key: String,
+    room: Room,
+    live: Live,
+    /// Where the arm was last drawn.
+    placed: Option<ArmPose>,
 }
 
 pub struct Wall {
     pub display: String,
     window: Retained<NSWindow>,
-    _layer: Retained<CAMetalLayer>,
-    surface: wgpu::Surface<'static>,
+    whole: Pane,
+    /// The part with the record in it, in front of the whole when it is up.
+    disc: Pane,
+    disc_up: bool,
     format: wgpu::TextureFormat,
     pixels: (u32, u32),
     points: (f64, f64),
     /// What the Dock and menu bar leave free: left, bottom.
     inset: (f64, f64),
 
-    stage: Option<Stage>,
-    small: Option<Stage>,
-    job: Option<Job>,
-    job_is_final: bool,
-    main: Option<Arc<Layers>>,
-    main_is_final: bool,
-    /// When the room on its way in was asked for, to time how long it takes.
-    asked: std::time::Instant,
-    /// The name the finished bake is kept under.
-    key: String,
-    bloom: Option<Tex>,
-    pose: ArmPose,
-    patch: Option<Patch>,
-    /// Arm positions already baked for this room. Lifting the arm off a
-    /// record should not have to wait for a bake, so the rest position is
-    /// made ahead of time and every position visited is kept.
-    poses: Vec<(ArmPose, Arc<Layers>)>,
-    /// The grade of the picture on screen, which during a change of room
-    /// is still the old room's.
-    look: Look,
-
-    developed: Option<Tex>,
-    /// The picture being dissolved away from, and how far along that is.
+    hung: Option<Hung>,
+    /// How far the first room has come up out of the desktop picture.
+    risen: f32,
+    /// The picture giving way to this one, and how far along that is.
     before: Option<Tex>,
     mix: f32,
     mix_secs: f32,
-    shown_once: bool,
+    /// The whole picture has changed since it was last drawn.
     dirty: bool,
+
+    /// The room that has been asked for: its key and its name.
+    awaited: (String, &'static str),
+    /// How long the change to it should take.
+    change_secs: f32,
+    /// Whether that is up, and there is no more of it to come.
+    finished: bool,
 
     source: Retained<NSTextField>,
     title: Retained<NSTextField>,
     artist: Retained<NSTextField>,
     lines: [Retained<NSTextField>; 3],
     status: Retained<NSTextField>,
-    name: String,
-    percent: i32,
+    percent: Option<i32>,
     placement: TextPlacement,
-    /// Where the lyric actually goes: the clearest stretch of wall near
-    /// where the scene asked for it, found by looking at the picture.
-    spot: Option<TextPlacement>,
-    lyric_dark: bool,
-    caption_dark: bool,
-    /// The picture has changed and the text has not been fitted to it yet.
-    text_stale: bool,
+    /// Where the words go and in what colour, found by looking at the
+    /// picture: the clearest stretch of wall near where the scene asks for.
+    fit: Fit,
     text_moved: bool,
 }
 
@@ -154,8 +184,17 @@ fn ink(field: &NSTextField, dark: bool, alpha: f64) {
     field.setShadow(Some(&shadow));
 }
 
+/// What sets one display apart from another, and from itself after its
+/// resolution or the Dock on it has changed.
+pub fn describe(screen: &NSScreen) -> String {
+    let (frame, visible) = (screen.frame(), screen.visibleFrame());
+    let numbers = |r: NSRect| [r.origin.x, r.origin.y, r.size.width, r.size.height];
+    format!("{} {:?} {:?} {}", super::lockscreen::display_id(screen), numbers(frame), numbers(visible), screen.backingScaleFactor())
+}
+
 impl Wall {
-    pub fn new(mtm: MainThreadMarker, gpu: &Gpu, screen: &NSScreen, display: String) -> Option<Wall> {
+    pub fn new(mtm: MainThreadMarker, gpu: &Gpu, screen: &NSScreen) -> Option<Wall> {
+        let display = super::lockscreen::display_id(screen);
         let frame = screen.frame();
         let visible = screen.visibleFrame();
         let scale = screen.backingScaleFactor();
@@ -173,14 +212,26 @@ impl Wall {
         window.setIgnoresMouseEvents(true);
         window.setCanHide(false);
         window.setHasShadow(false);
-        window.setBackgroundColor(Some(&NSColor::blackColor()));
+        // Clear until there is a room to show, so that it is the desktop
+        // picture the first one comes up out of.
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+
+        let pixels = (((frame.size.width * scale).round() as u32).max(1), ((frame.size.height * scale).round() as u32).max(1));
+        let panes = Pane::new(gpu, scale, 1).and_then(|whole| Ok((whole, Pane::new(gpu, scale, 2)?)));
+        let (mut whole, disc) = panes.map_err(|e| crate::log::warn(&format!("no surface for display {display}: {e}"))).ok()?;
+        let caps = whole.surface.get_capabilities(&gpu.adapter);
+        let format = caps.formats.iter().copied().find(|f| f.remove_srgb_suffix() != *f).or(caps.formats.first().copied())?;
+        whole.at = [0, 0, pixels.0, pixels.1];
+        whole.configure(gpu, format);
+        whole.layer.setOpacity(0.0);
+        disc.layer.setHidden(true);
+        whole.layer.addSublayer(&disc.layer);
 
         let bounds = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
         let content = NSView::initWithFrame(NSView::alloc(mtm), bounds);
         let picture = NSView::initWithFrame(NSView::alloc(mtm), bounds);
-        let layer = CAMetalLayer::new();
-        layer.setContentsScale(scale);
-        picture.setLayer(Some(&layer));
+        picture.setLayer(Some(&whole.layer));
         picture.setWantsLayer(true);
         content.setWantsLayer(true);
         content.addSubview(&picture);
@@ -208,69 +259,36 @@ impl Wall {
         window.setFrame_display(frame, true);
         window.orderFrontRegardless();
 
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut c_void);
-        let surface = match unsafe { gpu.instance.create_surface_unsafe(target) } {
-            Ok(surface) => surface,
-            Err(e) => {
-                crate::log::warn(&format!("no surface for display {display}: {e}"));
-                return None;
-            }
-        };
-        let pixels = (((frame.size.width * scale).round() as u32).max(1), ((frame.size.height * scale).round() as u32).max(1));
-        let caps = surface.get_capabilities(&gpu.adapter);
-        let format = caps.formats.iter().copied().find(|f| f.remove_srgb_suffix() != *f).or(caps.formats.first().copied())?;
-
-        let wall = Wall {
+        let placement = TextPlacement { x: 0.055, y: 0.115, align: Align::Leading };
+        Some(Wall {
             display,
             window,
-            _layer: layer,
-            surface,
+            whole,
+            disc,
+            disc_up: false,
             format,
             pixels,
             points: (frame.size.width, frame.size.height),
             inset: (visible.origin.x - frame.origin.x, visible.origin.y - frame.origin.y),
-            stage: None,
-            small: None,
-            job: None,
-            job_is_final: false,
-            main: None,
-            main_is_final: false,
-            asked: std::time::Instant::now(),
-            key: String::new(),
-            bloom: None,
-            pose: ArmPose::Parked,
-            patch: None,
-            poses: vec![],
-            look: Look::default(),
-            developed: None,
+            hung: None,
+            risen: 0.0,
             before: None,
             mix: 1.0,
             mix_secs: 1.0,
-            shown_once: false,
             dirty: false,
+            awaited: (String::new(), ""),
+            change_secs: 0.7,
+            finished: false,
             source,
             title,
             artist,
             lines,
             status,
-            name: String::new(),
-            percent: -1,
-            placement: TextPlacement { x: 0.055, y: 0.115, align: Align::Leading },
-            spot: None,
-            lyric_dark: false,
-            caption_dark: false,
-            text_stale: false,
+            percent: None,
+            placement,
+            fit: Fit { place: placement, dark: false, caption_dark: false },
             text_moved: false,
-        };
-        wall.configure(gpu);
-        Some(wall)
-    }
-
-    fn configure(&self, gpu: &Gpu) {
-        let Some(mut config) = self.surface.get_default_config(&gpu.adapter, self.pixels.0, self.pixels.1) else { return };
-        config.format = self.format;
-        config.present_mode = wgpu::PresentMode::Fifo;
-        self.surface.configure(&gpu.device, &config);
+        })
     }
 
     pub fn close(&self) {
@@ -291,66 +309,76 @@ impl Wall {
         (even(w), even(h))
     }
 
-    /// A different room, or the same room after something about it has
-    /// changed. The old picture stays up until the new one is fit to be seen.
-    ///
-    /// `resume` is a bake of this very room that was already under way,
-    /// so that going back to a scene picks up where it left off.
-    pub fn set_stage(&mut self, gpu: &Gpu, stage: Stage, pose: ArmPose, placement: TextPlacement, name: &str, resume: Option<Job>) {
-        self.name = name.to_string();
-        self.asked = std::time::Instant::now();
-        self.patch = None;
-        self.poses.clear();
-        self.small = None;
-        self.key = cache::key(&stage);
+    /// Look out for a different room. The old picture stays up until the new
+    /// one is fit to be seen, and then takes `secs` to give way.
+    pub fn expect(&mut self, key: &str, name: &'static str, placement: TextPlacement, secs: f32) {
+        self.awaited = (key.to_string(), name);
         self.placement = placement;
-        // A room baked before comes straight back off the disk.
-        if let Some((layers, held)) = cache::load(gpu, &self.key, stage.w, stage.h) {
-            self.bloom = Some(gpu.bloom(&layers, stage.built.look.exposure));
-            self.dissolve(if self.shown_once { 0.45 } else { 1.0 });
-            self.main = Some(Arc::new(layers));
-            self.main_is_final = true;
-            self.look = stage.built.look;
-            self.pose = held;
-            self.job = None;
-            self.stage = Some(stage);
-            self.show_progress();
-            self.note("from cache");
-            return;
-        }
-        self.pose = resume.as_ref().map_or(pose, Job::pose);
-        self.job = Some(resume.unwrap_or_else(|| Job::full(gpu, &stage, pose, FINISHED)));
-        self.job_is_final = true;
-        self.main_is_final = false;
-        self.stage = Some(stage);
-        self.show_progress();
+        self.change_secs = secs;
+        self.finished = false;
+        self.show_progress(None);
     }
 
-    /// The room being baked and how to carry on baking it, given up so the
-    /// work is not lost when the user moves on before it is done.
-    pub fn take_unfinished(&mut self) -> Option<(Stage, Job, String)> {
-        let job = self.job.take()?;
-        Some((self.stage.clone()?, job, self.key.clone()))
+    /// Whether the room asked for is up, and as good as it is going to be.
+    pub fn finished(&self) -> bool {
+        self.finished && !self.busy()
+    }
+
+    /// Take what the darkroom has made, if it is for this wall.
+    pub fn receive(&mut self, gpu: &Gpu, deck: &Deck, print: &Print) {
+        if print.key != self.awaited.0 {
+            return;
+        }
+        let up = self.hung.as_ref().is_some_and(|h| h.key == print.key);
+        match &print.what {
+            What::Soon(share) if !up => self.show_progress(Some(*share)),
+            What::Room(room, survey) => {
+                if let Some(hung) = self.hung.as_mut().filter(|_| up) {
+                    // The same picture, only better.
+                    (hung.room, hung.placed) = (room.clone(), None);
+                } else {
+                    self.text_moved = true;
+                    self.dissolve(gpu, deck, self.change_secs);
+                    self.hung = Some(Hung { key: print.key.clone(), live: room.rig.live(gpu), room: room.clone(), placed: None });
+                    self.frame_disc(gpu);
+                }
+                self.show_progress(None);
+                self.fit_text(survey);
+            }
+            What::Clearer if up => self.dirty = true,
+            What::Arm(keys) if up => {
+                // The arm may be about to look a little different where it
+                // is. In mid swing nobody could tell.
+                let alike = self.hung.as_ref().is_some_and(|h| arm::alike(&h.room.keys, keys, deck.pose));
+                if !alike && !deck.swinging {
+                    self.dissolve(gpu, deck, 0.6);
+                }
+                if let Some(hung) = self.hung.as_mut() {
+                    hung.room.keys = keys.clone();
+                    if !alike {
+                        hung.placed = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.finished = print.done;
     }
 
     /// Say that a room is on its way, and how far along. Without this a
     /// change of scene looks, for some seconds, like nothing happened.
-    fn show_progress(&mut self) {
-        let pending = match &self.job {
-            Some(job) if !self.main_is_final => Some((job.progress() * job.quality.passes as f32 / PRESENTABLE as f32).min(1.0)),
-            _ => None,
-        };
-        let percent = pending.map(|p| (p * 100.0) as i32).unwrap_or(-1);
+    fn show_progress(&mut self, share: Option<f32>) {
+        let percent = share.map(|s| (s * 100.0) as i32);
         if percent == self.percent {
             return;
         }
         self.percent = percent;
-        if percent < 0 {
+        let Some(percent) = percent else {
             self.status.setHidden(true);
             return;
-        }
-        ink(&self.status, self.caption_dark, 0.8);
-        self.status.setStringValue(&NSString::from_str(&format!("Developing {} · {percent}%", self.name)));
+        };
+        ink(&self.status, self.fit.caption_dark, 0.8);
+        self.status.setStringValue(&NSString::from_str(&format!("Developing {} · {percent}%", self.awaited.1)));
         self.status.sizeToFit();
         let size = self.status.frame().size;
         // Bottom right: the caption's mirror image.
@@ -359,258 +387,181 @@ impl Wall {
         self.status.setHidden(false);
     }
 
-    /// `SPINDLE_STATS=1` prints how long each stage of a new room took.
-    fn note(&self, what: &str) {
-        if std::env::var_os("SPINDLE_STATS").is_some() {
-            eprintln!("{what} after {:.1}s ({}x{})", self.asked.elapsed().as_secs_f32(), self.pixels.0, self.pixels.1);
+    // MARK: Drawing
+
+    /// Keep the picture as it is at this moment, and let what is drawn from
+    /// now on take its place over so many seconds.
+    pub fn dissolve(&mut self, gpu: &Gpu, deck: &Deck, secs: f32) {
+        if let Some(still) = self.still(gpu, deck, self.format) {
+            (self.before, self.mix, self.mix_secs) = (Some(still), 0.0, secs);
+            self.dirty = true;
         }
     }
 
-    fn dissolve(&mut self, secs: f32) {
-        if let Some(shown) = self.developed.take() {
-            self.before = Some(shown);
-        }
-        self.mix = 0.0;
-        self.mix_secs = secs;
-        self.dirty = true;
-        self.text_stale = true;
-    }
-
-    /// The art on the record has changed: dissolve to it rather than cut.
-    pub fn art_changed(&mut self) {
-        if self.main.is_some() {
-            self.dissolve(0.9);
+    /// Be done with any change that is under way. For when nobody is looking.
+    pub fn settle(&mut self) {
+        if self.mix < 1.0 {
+            (self.before, self.mix, self.dirty) = (None, 1.0, true);
         }
     }
 
-    /// Whether there is anything still to bake or animate.
+    /// The picture as it ought to be by now, for the lock screen.
+    pub fn portrait(&mut self, gpu: &Gpu, deck: &Deck) -> Option<Tex> {
+        let mut enc = gpu.encoder();
+        self.place(gpu, &mut enc, deck);
+        gpu.submit(enc);
+        self.still(gpu, deck, wgpu::TextureFormat::Rgba8UnormSrgb)
+    }
+
+    /// The whole picture as it is at this moment, as a picture of its own.
+    fn still(&self, gpu: &Gpu, deck: &Deck, format: wgpu::TextureFormat) -> Option<Tex> {
+        let hung = self.hung.as_ref()?;
+        let out = gpu.tex(self.pixels.0, self.pixels.1, format, "still");
+        let mut enc = gpu.encoder();
+        self.develop(gpu, &mut enc, &out.view, format, hung, deck, [0, 0]);
+        gpu.submit(enc);
+        Some(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn develop(&self, gpu: &Gpu, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, format: wgpu::TextureFormat, hung: &Hung, deck: &Deck, from: [u32; 2]) {
+        let frame = Frame {
+            layers: &hung.room.layers,
+            bloom: &hung.room.bloom,
+            art: [&deck.label, &deck.sleeve, &deck.last],
+            arm: Some(&hung.live),
+            angle: deck.angle,
+            shutter: deck.shutter,
+            look: hung.room.look,
+            size: [self.pixels.0, self.pixels.1],
+            from,
+            before: self.before.as_ref().map(|tex| (tex, smooth(self.mix))),
+        };
+        gpu.develop(enc, view, format, &frame);
+    }
+
+    /// Lay the small pane over wherever this room has its record.
+    fn frame_disc(&mut self, gpu: &Gpu) {
+        let Some(hung) = self.hung.as_ref() else { return };
+        let (bake, screen) = ([hung.room.layers.w, hung.room.layers.h], [self.pixels.0, self.pixels.1]);
+        let [x, y, w, h] = hung.room.rig.disc();
+        let near = |v: u32, i: usize| v * screen[i] / bake[i];
+        let far = |v: u32, i: usize| (v * screen[i]).div_ceil(bake[i]).min(screen[i]);
+        let (x0, y0) = (near(x, 0), near(y, 1));
+        self.disc.at = [x0, y0, far(x + w, 0) - x0, far(y + h, 1) - y0];
+        let scale = self.disc.layer.contentsScale();
+        let [x, y, w, h] = self.disc.at.map(|v| v as f64 / scale);
+        // Layers count up from the bottom.
+        let rect = NSRect::new(NSPoint::new(x, self.points.1 - y - h), NSSize::new(w, h));
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.disc.layer.setHidden(true);
+        self.disc.layer.setFrame(rect);
+        CATransaction::commit();
+        self.disc_up = false;
+        self.disc.configure(gpu, self.format);
+    }
+
+    /// Whether there is more to draw even if nothing on the deck moves.
     pub fn busy(&self) -> bool {
-        self.job.is_some() || self.patch.is_some() || self.mix < 1.0 || self.dirty
+        self.hung.is_some() && (self.dirty || self.mix < 1.0 || self.risen < 1.0)
     }
 
-    pub fn baking(&self) -> bool {
-        self.job.is_some() || self.patch.as_ref().is_some_and(|p| p.job.is_some())
-    }
-
-    /// Whether the finished picture is on screen.
-    pub fn finished(&self) -> bool {
-        self.main_is_final && self.job.is_none()
-    }
-
-    /// Whether someone is waiting on the bake in hand: a new room, or the
-    /// arm on its way somewhere.
-    pub fn hurried(&self) -> bool {
-        self.job.is_some() || self.patch.as_ref().is_some_and(|p| p.job.is_some() && !p.spare)
-    }
-
-    /// Spend up to `budget` on whatever bake is outstanding. Returns true
-    /// when this call finished the room.
-    pub fn step(&mut self, gpu: &Gpu, budget: Duration, tile_secs: f32, wanted: ArmPose) -> bool {
-        let finished = self.bake(gpu, budget, tile_secs, wanted);
-        self.show_progress();
-        finished
-    }
-
-    fn bake(&mut self, gpu: &Gpu, budget: Duration, tile_secs: f32, wanted: ArmPose) -> bool {
-        if let Some(mut job) = self.job.take() {
-            // A stage is a handful of shared pointers; its own copy leaves
-            // `self` free to be changed below.
-            let Some(stage) = self.stage.clone() else { return false };
-            let stage = &stage;
-            job.tile_secs = tile_secs;
-            let look = stage.built.look;
-            let exposure = look.exposure;
-            if !job.step(gpu, stage, budget) {
-                self.job = Some(job);
-                return false;
-            }
-            // With nothing on screen at all, anything beats black: the very
-            // first picture is shown as soon as there is one.
-            let enough = if self.shown_once || self.main.is_some() { PRESENTABLE } else { 2 };
-            let fresh = !self.main_is_final && (job.passes_done() >= enough || job.done());
-            if fresh {
-                self.note("on screen");
-                self.dissolve(if self.shown_once { 0.7 } else { 1.2 });
-                let (w, h) = job.size();
-                self.main = Some(Arc::new(gpu.layers(w, h)));
-                self.main_is_final = true;
-                self.look = look;
-                self.bloom = None;
-            }
-            let due = fresh || job.done() || job.passes_done() % REFRESH == 0;
-            if let Some(main) = self.main.as_ref().filter(|_| self.main_is_final && due) {
-                // Cleaned afresh each time, from all the light so far.
-                job.resolve(gpu, stage, main);
-                if self.bloom.is_none() || job.done() {
-                    self.bloom = Some(gpu.bloom(main, exposure));
-                }
-                self.dirty = true;
-                if job.done() {
-                    self.note("finished");
-                    cache::save(gpu, &self.key, main, self.pose);
-                    return true;
-                }
-            }
-            self.job = Some(job);
-            return false;
+    /// Put the arm where it is by now. It stays where it was drawn last
+    /// until that is visibly wrong, but where it has been traced it is drawn
+    /// exactly.
+    fn place(&mut self, gpu: &Gpu, enc: &mut wgpu::CommandEncoder, deck: &Deck) {
+        let Some(hung) = self.hung.as_mut() else { return };
+        let (room, pose) = (&hung.room, deck.pose);
+        let scale = self.pixels.0 as f32 / room.layers.w as f32;
+        let traced = || room.keys.iter().any(|k| k.pose == pose);
+        let wrong = |at: ArmPose| at != pose && (room.rig.apart(at, pose) * scale > NUDGE || traced());
+        if hung.placed.is_none_or(wrong) {
+            gpu.place(enc, &hung.live, &arm::nearest(&room.keys, pose), pose);
+            hung.placed = Some(pose);
+            self.dirty = true;
         }
-
-        let Some(stage) = self.stage.as_ref() else { return false };
-        if !self.main_is_final {
-            return false;
-        }
-        if let Some(patch) = self.patch.as_mut() {
-            if let Some(job) = patch.job.as_mut() {
-                job.tile_secs = tile_secs;
-                job.step(gpu, stage, budget);
-                if job.done() {
-                    job.resolve(gpu, stage, &patch.layers);
-                    patch.job = None;
-                    self.dirty = true;
-                }
-            }
-            return false;
-        }
-        let rect = stage.arm_rect();
-        let known = |poses: &[(ArmPose, Arc<Layers>)], pose: ArmPose| poses.iter().find(|(p, _)| *p == pose).map(|(_, l)| l.clone());
-        if wanted != self.pose {
-            // Somewhere the arm has been before needs no bake at all.
-            self.patch = Some(match known(&self.poses, wanted) {
-                Some(layers) => Patch { job: None, layers, rect, pose: wanted, blend: 0.0, spare: false },
-                None => {
-                    let job = Job::region(gpu, stage, wanted, PATCH, rect);
-                    Patch { layers: Arc::new(gpu.layers(rect[2], rect[3])), job: Some(job), rect, pose: wanted, blend: 0.0, spare: false }
-                }
-            });
-        } else if self.pose != ArmPose::Parked && known(&self.poses, ArmPose::Parked).is_none() {
-            // While a record plays, get the rest position ready, so that
-            // stopping the music lifts the arm at once.
-            let job = Job::region(gpu, stage, ArmPose::Parked, PATCH, rect);
-            self.patch = Some(Patch { layers: Arc::new(gpu.layers(rect[2], rect[3])), job: Some(job), rect, pose: ArmPose::Parked, blend: 0.0, spare: true });
-        }
-        false
     }
 
-    /// Move the dissolves along by `dt` seconds.
-    pub fn advance(&mut self, gpu: &Gpu, dt: f32) {
-        if self.mix < 1.0 && self.developed.is_some() {
+    /// Bring the screen up to date, `dt` seconds after the last time.
+    pub fn draw(&mut self, gpu: &Gpu, deck: &Deck, dt: f32) {
+        if self.hung.is_none() {
+            return;
+        }
+        let mut enc = gpu.encoder();
+        self.place(gpu, &mut enc, deck);
+        if self.mix < 1.0 {
             self.mix = (self.mix + dt / self.mix_secs).min(1.0);
             self.dirty = true;
             if self.mix >= 1.0 {
                 self.before = None;
             }
         }
-        let Some(patch) = self.patch.as_mut() else { return };
-        if patch.job.is_some() {
-            return;
+        if self.risen < 1.0 {
+            self.risen = (self.risen + dt / 1.2).min(1.0);
+            self.dirty = true;
         }
-        if !self.poses.iter().any(|(p, _)| *p == patch.pose) {
-            if self.poses.len() >= 8 {
-                self.poses.remove(0);
-            }
-            self.poses.push((patch.pose, patch.layers.clone()));
-        }
-        if patch.spare {
-            self.patch = None;
-            return;
-        }
-        patch.blend = (patch.blend + dt / 0.9).min(1.0);
-        self.dirty = true;
-        if patch.blend >= 1.0 {
-            // The arm has arrived. Make it part of the room, so the next
-            // move starts from here.
-            if let Some(main) = self.main.as_ref() {
-                gpu.commit(&patch.layers, main, patch.rect[0], patch.rect[1]);
-            }
-            self.pose = patch.pose;
-            self.patch = None;
+        if self.dirty {
+            self.dirty = !self.show(gpu, enc, deck, true);
+        } else if deck.shutter > 0.0 {
+            self.show(gpu, enc, deck, false);
         }
     }
 
-    /// Develop the room and put it on screen. Cheap: this is the only work
-    /// done per frame while a record turns.
-    pub fn draw(&mut self, gpu: &Gpu, art: &Art, angle: f32, grain_seed: f32) {
-        let Some(main) = self.main.clone() else { return };
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.configure(gpu);
-                return;
+    /// Draw one of the panes and put it on screen. Returns whether it is.
+    fn show(&mut self, gpu: &Gpu, mut enc: wgpu::CommandEncoder, deck: &Deck, whole: bool) -> bool {
+        let Some(hung) = self.hung.as_ref() else { return false };
+        let pane = if whole { &self.whole } else { &self.disc };
+        // When one pane takes over from the other, the new picture and the
+        // change of places have to reach the screen in the same instant.
+        let change = self.disc_up == whole;
+        let rising = whole && self.whole.layer.opacity() < 1.0;
+        let together = change || rising;
+        if together {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            pane.layer.setPresentsWithTransaction(true);
+        }
+        let frame = pane.next(gpu, self.format);
+        let shown = frame.is_some();
+        if let Some(frame) = frame {
+            let view = frame.texture.create_view(&Default::default());
+            self.develop(gpu, &mut enc, &view, self.format, hung, deck, [pane.at[0], pane.at[1]]);
+            gpu.submit(enc);
+            gpu.queue.present(frame);
+            if change {
+                self.disc.layer.setHidden(whole);
             }
-            _ => return,
-        };
-        let view = frame.texture.create_view(&Default::default());
-        if self.developed.as_ref().is_none_or(|d| d.w != main.w || d.h != main.h) {
-            self.developed = Some(gpu.tex(main.w, main.h, DEVELOPED, "developed"));
+            if rising {
+                self.whole.layer.setOpacity(smooth(self.risen));
+                if self.risen >= 1.0 {
+                    // Nothing behind it can be seen from here on.
+                    self.window.setBackgroundColor(Some(&NSColor::blackColor()));
+                    self.window.setOpaque(true);
+                }
+            }
+        } else {
+            // The arm may have been drawn even so.
+            gpu.submit(enc);
         }
-        let developed = self.developed.as_ref().expect("just made");
-        let arm = self.patch.as_ref().filter(|p| p.blend > 0.0).map(|p| (&*p.layers, p.rect[0], p.rect[1], smooth(p.blend)));
-        // Both steps of a frame go to the GPU together.
-        let mut enc = gpu.encoder();
-        gpu.develop(
-            &mut enc,
-            &developed.view,
-            DEVELOPED,
-            &Frame {
-                layers: &main,
-                bloom: self.bloom.as_ref().unwrap_or(&gpu.black),
-                label: &art.label,
-                sleeve: &art.sleeve,
-                last: &art.last,
-                arm,
-                angle,
-                look: self.look,
-                fade: 1.0,
-                grain_seed,
-            },
-        );
-        if self.text_stale {
-            self.text_stale = false;
-            // The picture has to exist before it can be looked at.
-            gpu.submit(std::mem::replace(&mut enc, gpu.encoder()));
-            let pixels = gpu.read(developed);
-            let coverage = gpu.read_raw(&main.uv, 8);
-            self.fit_text(&pixels, &coverage);
+        if together {
+            CATransaction::commit();
+            pane.layer.setPresentsWithTransaction(false);
         }
-        let developed = self.developed.as_ref().expect("just made");
-        // The very first picture comes up out of black.
-        let from = match self.before.as_ref() {
-            Some(before) => before,
-            None if !self.shown_once => &gpu.black,
-            None => developed,
-        };
-        gpu.blit(&mut enc, &view, self.format, from, developed, smooth(self.mix));
-        gpu.submit(enc);
-        gpu.queue.present(frame);
-        if self.mix >= 1.0 {
-            self.shown_once = true;
+        if shown {
+            self.disc_up = !whole;
         }
-        self.dirty = false;
-    }
-
-    /// The developed picture as pixels, for the lock screen.
-    pub fn snapshot(&self, gpu: &Gpu) -> Option<crate::render::gpu::Image> {
-        self.developed.as_ref().map(|t| gpu.read(t))
+        shown
     }
 
     // MARK: Captions
 
-    fn lyric_width(&self) -> f64 {
-        (self.points.0 * 0.34).clamp(300.0, 640.0)
-    }
-
-    /// Look at the picture and decide where words can be read.
-    fn fit_text(&mut self, pixels: &crate::render::gpu::Image, coverage: &[u8]) {
-        let (w, h) = self.points;
-        let gutter = ((self.inset.0 + 40.0) / w) as f32;
-        let caption = [gutter, (1.0 - (self.inset.1 + 40.0 + 72.0) / h) as f32, 0.2, (72.0 / h) as f32];
-        let block = ((self.lyric_width() / w) as f32, (128.0 / h) as f32);
-        let fit = textfit::fit(pixels, coverage, block, gutter, self.placement, caption);
-        let before = (self.spot, self.lyric_dark, self.caption_dark);
-        self.spot = Some(fit.place);
-        self.lyric_dark = fit.dark;
-        self.caption_dark = fit.caption_dark;
-        self.text_moved = before != (self.spot, self.lyric_dark, self.caption_dark);
+    /// Decide where on the picture words can be read.
+    fn fit_text(&mut self, survey: &Survey) {
+        let small = |(a, b): (f64, f64)| (a as f32, b as f32);
+        let fit = textfit::fit(survey, &Ask::new(small(self.points), small(self.inset), self.placement));
+        self.text_moved |= fit != self.fit;
+        self.fit = fit;
     }
 
     /// Whether the last picture moved or recoloured the text. Asking clears it.
@@ -622,7 +573,7 @@ impl Wall {
     /// as part of the desktop, not as a window someone forgot to close.
     pub fn set_caption(&self, text: Option<(&str, &str, &str)>) {
         let fields = [(&self.artist, 0.66), (&self.title, 0.94), (&self.source, 0.50)];
-        let Some((source, title, artist)) = text else {
+        let Some((source, title, artist)) = text.filter(|_| self.hung.is_some()) else {
             fields.iter().for_each(|(f, _)| f.setHidden(true));
             return;
         };
@@ -632,7 +583,7 @@ impl Wall {
         let mut y = self.inset.1 + gutter;
         let width = (self.points.0 * 0.5).min(640.0);
         for ((field, alpha), value) in fields.iter().zip([artist, title, source]) {
-            ink(field, self.caption_dark, *alpha);
+            ink(field, self.fit.caption_dark, *alpha);
             field.setStringValue(&NSString::from_str(value));
             field.sizeToFit();
             let size = field.frame().size;
@@ -647,12 +598,12 @@ impl Wall {
     /// Three lines of the lyric: the one being sung, and its neighbours.
     /// A long line wraps rather than run off across the room.
     pub fn set_lyrics(&self, text: Option<(Option<&str>, &str, Option<&str>)>) {
-        let Some((before, now, after)) = text else {
+        let Some((before, now, after)) = text.filter(|_| self.hung.is_some()) else {
             self.lines.iter().for_each(|f| f.setHidden(true));
             return;
         };
-        let place = self.spot.unwrap_or(self.placement);
-        let width = self.lyric_width();
+        let place = self.fit.place;
+        let width = textfit::lyric_width(self.points.0 as f32) as f64;
         let anchor = self.points.0 * place.x as f64;
         let (x, align) = match place.align {
             Align::Leading => (anchor, NSTextAlignment::Left),
@@ -662,7 +613,7 @@ impl Wall {
         let mut top = self.points.1 * (1.0 - place.y as f64);
         let rows = [(before.unwrap_or(""), 0.50), (now, 0.96), (after.unwrap_or(""), 0.50)];
         for (field, (value, alpha)) in self.lines.iter().zip(rows) {
-            ink(field, self.lyric_dark, alpha);
+            ink(field, self.fit.dark, alpha);
             field.setStringValue(&NSString::from_str(if value.is_empty() { " " } else { value }));
             field.setAlignment(align);
             let height = field.sizeThatFits(NSSize::new(width, 400.0)).height;

@@ -10,7 +10,10 @@ use crate::render::gpu::Image;
 use crate::scene::{Align, TextPlacement};
 
 const GRID: (usize, usize) = (96, 60);
+/// As big as a picture need be to be looked at: six samples across a cell.
+pub const LOOK: (u32, u32) = (GRID.0 as u32 * 6, GRID.1 as u32 * 6);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fit {
     pub place: TextPlacement,
     /// Near-black text, for a bright wall. Otherwise white.
@@ -18,16 +21,56 @@ pub struct Fit {
     pub caption_dark: bool,
 }
 
+/// What has to be fitted in, all as fractions of the screen.
+pub struct Ask {
+    /// The size the three lines of the lyric need.
+    block: (f32, f32),
+    /// The margin the caption keeps from the left edge.
+    gutter: f32,
+    want: TextPlacement,
+    /// The caption's box: x, y, width, height.
+    caption: [f32; 4],
+}
+
+impl Ask {
+    /// For a screen this many points across and down, of which the Dock
+    /// takes `inset` on the left and at the bottom. `want` is where the
+    /// scene would like the lyric.
+    pub fn new((w, h): (f32, f32), inset: (f32, f32), want: TextPlacement) -> Ask {
+        let gutter = (inset.0 + 40.0) / w;
+        Ask {
+            block: (lyric_width(w) / w, 128.0 / h),
+            gutter,
+            want,
+            caption: [gutter, 1.0 - (inset.1 + 40.0 + 72.0) / h, 0.2, 72.0 / h],
+        }
+    }
+
+    pub fn block(&self) -> (f32, f32) {
+        self.block
+    }
+
+    pub fn caption(&self) -> [f32; 4] {
+        self.caption
+    }
+}
+
+/// How wide a line of the lyric may be on a screen `w` points across.
+pub fn lyric_width(w: f32) -> f32 {
+    (w * 0.34).clamp(300.0, 640.0)
+}
+
 /// The picture boiled down to a coarse grid: how bright each cell is, and
 /// whether album art shows in it.
-struct Survey {
+pub struct Survey {
     lum: Vec<f32>,
     fine: Vec<f32>,
     art: Vec<bool>,
 }
 
 impl Survey {
-    fn new(pixels: &Image, coverage: &[u8]) -> Survey {
+    /// Look at a picture. `shows_art` tells whether a pixel is of a cover.
+    pub fn new(pixels: &Image, shows_art: impl Fn(u32, u32) -> bool) -> Survey {
         let (gw, gh) = GRID;
         let (w, h) = (pixels.w as usize, pixels.h as usize);
         let mut survey = Survey { lum: vec![0.0; gw * gh], fine: vec![0.0; gw * gh], art: vec![false; gw * gh] };
@@ -45,9 +88,7 @@ impl Survey {
                         sum += v;
                         sq += v * v;
                         n += 1.0;
-                        // The coverage layer's last channel is non-zero wherever art shows.
-                        let c = (y * w + x) * 8 + 6;
-                        art |= coverage.get(c..c + 2).is_some_and(|b| b != [0, 0]);
+                        art |= shows_art(x as u32, y as u32);
                     }
                 }
                 let mean = sum / n.max(1.0);
@@ -88,16 +129,13 @@ impl Survey {
     }
 }
 
-/// Find the lyric's place. `block` is the size the three lines need and
-/// `gutter` the margin the caption keeps from the left edge, all as
-/// fractions of the picture. `caption` is the caption's box: x, y, w, h.
+/// Find the lyric's place.
 ///
 /// The block is only ever set on one of three columns: against the left
 /// gutter, where it lines up with the caption below it; mirrored against
 /// the right; or dead centre. Anywhere else looks like an accident.
-pub fn fit(pixels: &Image, coverage: &[u8], block: (f32, f32), gutter: f32, want: TextPlacement, caption: [f32; 4]) -> Fit {
+pub fn fit(survey: &Survey, &Ask { block, gutter, want, caption }: &Ask) -> Fit {
     let (gw, gh) = GRID;
-    let survey = Survey::new(pixels, coverage);
     let cells = |f: f32, n: usize| ((f * n as f32).ceil() as usize).clamp(1, n);
     let (bw, bh) = (cells(block.0, gw), cells(block.1, gh) + 1);
     // Clear of the menu bar above, and of the deck, caption and Dock below.

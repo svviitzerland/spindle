@@ -1,6 +1,13 @@
 //! The menu-bar app: one wallpaper window per display, and the wiring
 //! between what is playing and what the deck is doing.
+//!
+//! The main thread only ever draws. Rooms are baked on a thread of their own
+//! (`darkroom.rs`), the music apps are asked about on another
+//! (`nowplaying.rs`), and covers are got ready on whichever is free. Each
+//! calls `nudge` when it has something, and `App::collect` takes it in.
 
+mod cue;
+mod darkroom;
 pub mod lockscreen;
 pub mod nowplaying;
 pub mod prefs;
@@ -11,31 +18,33 @@ mod wall;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationDidChangeScreenParametersNotification,
-    NSScreen, NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSScreen, NSWindowDidChangeOcclusionStateNotification, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSProcessInfo, NSProcessInfoThermalState, NSRunLoop, NSRunLoopCommonModes,
-    NSString, NSTimer,
+    NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSProcessInfo,
+    NSProcessInfoThermalState, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
 };
+use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange};
 
-use crate::render::bake::{Job, Stage};
-use crate::render::cache;
 use crate::render::gpu::{Gpu, Image, Tex};
-use crate::scene::deck::ArmPose;
-use crate::scene::{self, cover, presets, pressing, time};
+use crate::scene::{cover, presets, pressing, time};
+use cue::Cue;
+use darkroom::{Darkroom, Want};
 use nowplaying::{Event, Lyrics, Monitor, NowPlaying, Source};
 use ui::{Action, Ui};
-use wall::{Art, Wall};
+use wall::{Deck, Wall};
 
 /// 33⅓ revolutions a minute, in radians a second.
 const RPM_33: f32 = 33.333 / 60.0 * std::f32::consts::TAU;
@@ -44,51 +53,95 @@ const RPM_33: f32 = 33.333 / 60.0 * std::f32::consts::TAU;
 /// as a video being paused.
 const SPIN_UP: f32 = 0.62;
 const COAST: f32 = 1.45;
-/// How many places the arm stops at on its way across a side. Each is a
-/// small bake of its own, so a side is a handful of them and not hundreds.
-const ARM_STEPS: f32 = 6.0;
-/// How long a half-baked room is kept when nothing is working on it.
-const LEFTOVER: Duration = Duration::from_secs(120);
+/// How long the shutter is open for each frame, in seconds: half of a
+/// sixtieth, as in a film camera.
+const SHUTTER: f32 = 0.5 / 60.0;
+/// How often to do the chores, in seconds, and how often when nobody can
+/// see the walls.
+const CHORES: f64 = 1.0;
+const CHORES_UNSEEN: f64 = 5.0;
+
+/// What calls for each frame while something moves.
+enum Pulse {
+    /// The display itself, which can say when a frame will be seen.
+    Display(Retained<CADisplayLink>),
+    /// Before macOS 14 it could not be asked, and a timer has to do.
+    Timer(Retained<NSTimer>),
+}
+
+impl Pulse {
+    fn start(mtm: MainThreadMarker, delegate: &Delegate) -> Option<Pulse> {
+        let main = NSRunLoop::mainRunLoop();
+        let screen = NSScreen::screens(mtm).firstObject()?;
+        // Common modes, so the record keeps turning while a menu is open.
+        if screen.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
+            let link = unsafe { screen.displayLinkWithTarget_selector(delegate, sel!(frame:)) };
+            // A display that could go faster need not: this is no game.
+            link.setPreferredFrameRateRange(CAFrameRateRange { minimum: 40.0, maximum: 80.0, preferred: 60.0 });
+            unsafe { link.addToRunLoop_forMode(&main, NSRunLoopCommonModes) };
+            return Some(Pulse::Display(link));
+        }
+        let timer = unsafe { NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(1.0 / 60.0, delegate, sel!(frame:), None, true) };
+        unsafe { main.addTimer_forMode(&timer, NSRunLoopCommonModes) };
+        Some(Pulse::Timer(timer))
+    }
+}
+
+impl Drop for Pulse {
+    fn drop(&mut self) {
+        match self {
+            Pulse::Display(link) => link.invalidate(),
+            Pulse::Timer(timer) => timer.invalidate(),
+        }
+    }
+}
+
+/// A cover ready to be put on the deck: which one it is, counting from the
+/// first, and a small copy for the settings window.
+type Cover = (u32, Arc<Tex>, Arc<Image>);
 
 struct App {
     mtm: MainThreadMarker,
-    gpu: Gpu,
+    gpu: Arc<Gpu>,
     ui: Rc<Ui>,
     monitor: Monitor,
+    darkroom: Darkroom,
     walls: Vec<Wall>,
-    /// What the room on screen was built from, to tell when it must be rebuilt.
+    /// The displays the walls were put up for, as `wall::describe` has them.
+    screens: Vec<String>,
+    /// What the room on screen was made from, to tell when it must change.
     room: String,
-    placement: scene::TextPlacement,
 
-    art: Art,
-    /// The cover of the track before this one, for the stack beside the deck.
+    deck: Deck,
+    cue: Cue,
+    /// How fast the record is turning; 1 is as it should be.
+    speed: f32,
+    /// The cover of the track that is playing, large and small.
     cover: Arc<Tex>,
-    /// The sleeve on the deck, small, for the settings window.
     cover_small: Arc<Image>,
+    covers_asked: u32,
+    cover_tx: Sender<Cover>,
+    cover_rx: Receiver<Cover>,
+
     playing: Option<NowPlaying>,
     track: String,
     lyrics: Option<Lyrics>,
+    /// The line of them that is up.
+    line: Option<usize>,
     denied: Option<Source>,
     alert: Option<Source>,
 
-    angle: f32,
-    speed: f32,
-    frame: u32,
-    last_tick: Instant,
-    last_second: Instant,
-    timer: Option<Retained<NSTimer>>,
-    interval: f64,
-    hidden: bool,
-
+    /// There while anything moves, and only then.
+    pulse: Option<Pulse>,
+    last_frame: f64,
+    chores: Option<Retained<NSTimer>>,
+    /// Whether any of the walls can be seen.
+    seen: bool,
     /// Whether there is power to spare for work nobody is waiting on.
     spare: bool,
-    /// A room being baked for later, and the ones still to do.
-    ahead: Option<(Stage, Job, String)>,
-    /// When that bake was last worked on. Half a bake is a couple of
-    /// hundred megabytes of GPU memory, too much to hold for long against
-    /// the chance of going back to it.
-    ahead_touched: Instant,
-    ahead_queue: Vec<&'static str>,
+    /// Low Power Mode is the user saying what matters more. The room stays;
+    /// the motion goes.
+    saving: bool,
 
     lock_wanted: bool,
     lock_after: Instant,
@@ -140,9 +193,16 @@ define_class!(
     }
 
     impl Delegate {
-        #[unsafe(method(tick:))]
-        fn tick(&self, _timer: &NSTimer) {
-            with_app(App::tick);
+        /// Sent by a display link or by a timer.
+        #[unsafe(method(frame:))]
+        fn frame(&self, sender: &AnyObject) {
+            let at = sender.downcast_ref::<CADisplayLink>().map_or_else(|| CACurrentMediaTime(), CADisplayLink::targetTimestamp);
+            with_app(|app| app.frame(at));
+        }
+
+        #[unsafe(method(chores:))]
+        fn chores(&self, _timer: &NSTimer) {
+            with_app(App::do_chores);
             // A modal alert runs its own event loop, so it is shown only
             // once nothing of the app's is borrowed.
             let alert = with_app(|app| app.alert.take().map(|source| (source, app.ui.clone()))).flatten();
@@ -156,12 +216,21 @@ define_class!(
             with_app(App::rebuild_walls);
         }
 
+        /// Something was moved over the desktop, or away from it.
+        #[unsafe(method(coverChanged:))]
+        fn cover_changed(&self, _note: &NSNotification) {
+            with_app(App::look_up);
+        }
+
+        /// Music or Spotify says that it has started, stopped or moved on.
+        #[unsafe(method(musicChanged:))]
+        fn music_changed(&self, _note: &NSNotification) {
+            with_app(|app| app.monitor.look());
+        }
+
         #[unsafe(method(woke:))]
         fn woke(&self, _note: &NSNotification) {
-            with_app(|app| {
-                app.monitor.refresh();
-                app.last_tick = Instant::now();
-            });
+            with_app(|app| app.monitor.look());
         }
     }
 );
@@ -197,10 +266,23 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 /// What the menu and the settings window call. If the app is in the middle
-/// of something, the request waits for the next tick.
+/// of something, the request waits until it is done.
 fn act(action: Action) {
     PENDING.with(|p| p.borrow_mut().push(action));
     with_app(App::drain_actions);
+}
+
+/// Have the main thread take in what the others have made. This may be
+/// called from any of them, as often as they like: until it gets round to
+/// it, once is as good as many times.
+fn nudge() {
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    if !CALLED.swap(true, Ordering::AcqRel) {
+        DispatchQueue::main().exec_async(|| {
+            CALLED.store(false, Ordering::Release);
+            with_app(App::collect);
+        });
+    }
 }
 
 pub fn run() {
@@ -218,7 +300,7 @@ pub fn run() {
 
 fn launch(mtm: MainThreadMarker) {
     let gpu = match Gpu::new() {
-        Ok(gpu) => gpu,
+        Ok(gpu) => Arc::new(gpu),
         Err(e) => {
             crate::log::warn(&format!("no GPU: {e}"));
             NSApplication::sharedApplication(mtm).terminate(None);
@@ -228,42 +310,49 @@ fn launch(mtm: MainThreadMarker) {
     pressing::install_guide();
     let idle_image = cover::cover("spindle", 1024);
     let idle = Arc::new(gpu.art(&idle_image));
-    let cover_small = Arc::new(nowplaying::square(idle_image, 168));
-    let cover_tex = idle.clone();
     let last = Arc::new(gpu.art(&cover::cover("low hours", 512)));
     let (lock_tx, lock_rx) = channel();
-    let monitor = Monitor::start();
+    let (cover_tx, cover_rx) = channel();
+    let monitor = Monitor::start(nudge);
     monitor.set_lookup(prefs::lyrics_lookup());
-    let now = Instant::now();
     let mut app = App {
         mtm,
-        ui: Rc::new(Ui::new(mtm, act)),
+        ui: Rc::new(Ui::new(mtm, gpu.clone(), act, nudge)),
         monitor,
+        darkroom: Darkroom::open(gpu.clone(), nudge),
         walls: vec![],
+        screens: vec![],
         room: String::new(),
-        placement: presets::get("daylight").lyrics,
-        art: Art { label: idle.clone(), sleeve: idle, last },
-        cover: cover_tex,
-        cover_small,
+        deck: Deck {
+            label: idle.clone(),
+            sleeve: idle.clone(),
+            last,
+            angle: 0.6,
+            shutter: 0.0,
+            pose: Cue::new().pose(),
+            swinging: false,
+        },
+        cue: Cue::new(),
+        speed: 0.0,
+        cover: idle,
+        cover_small: Arc::new(nowplaying::square(idle_image, 168)),
+        covers_asked: 0,
+        cover_tx,
+        cover_rx,
         playing: None,
         track: String::new(),
         lyrics: None,
+        line: None,
         denied: None,
         alert: None,
-        angle: 0.6,
-        speed: 0.0,
-        frame: 0,
-        last_tick: now,
-        last_second: now,
-        timer: None,
-        interval: 0.0,
-        hidden: false,
+        pulse: None,
+        last_frame: 0.0,
+        chores: None,
+        seen: true,
         spare: power_to_spare(),
-        ahead: None,
-        ahead_touched: now,
-        ahead_queue: vec![],
+        saving: NSProcessInfo::processInfo().isLowPowerModeEnabled(),
         lock_wanted: prefs::lock_screen(),
-        lock_after: now,
+        lock_after: Instant::now(),
         lock_files: HashMap::new(),
         lock_tx,
         lock_rx,
@@ -271,25 +360,34 @@ fn launch(mtm: MainThreadMarker) {
     };
     app.rebuild_walls();
     app.refresh_ui();
-    app.set_interval(1.0 / 60.0);
+    app.schedule_chores();
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 
     DELEGATE.with(|d| {
         let d = d.borrow();
         let Some(delegate) = d.as_ref() else { return };
+        let here = NSNotificationCenter::defaultCenter();
+        let everywhere = NSDistributedNotificationCenter::defaultCenter();
         unsafe {
-            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
-                delegate,
-                sel!(screensChanged:),
-                Some(NSApplicationDidChangeScreenParametersNotification),
-                None,
-            );
+            here.addObserver_selector_name_object(delegate, sel!(screensChanged:), Some(NSApplicationDidChangeScreenParametersNotification), None);
+            here.addObserver_selector_name_object(delegate, sel!(coverChanged:), Some(NSWindowDidChangeOcclusionStateNotification), None);
             NSWorkspace::sharedWorkspace().notificationCenter().addObserver_selector_name_object(
                 delegate,
                 sel!(woke:),
                 Some(NSWorkspaceDidWakeNotification),
                 None,
             );
+            for name in nowplaying::ANNOUNCEMENTS {
+                // At once: an app that is never in front would otherwise be
+                // told only when it next was.
+                everywhere.addObserver_selector_name_object_suspensionBehavior(
+                    delegate,
+                    sel!(musicChanged:),
+                    Some(&NSString::from_str(name)),
+                    None,
+                    NSNotificationSuspensionBehavior::DeliverImmediately,
+                );
+            }
         }
     });
 }
@@ -299,65 +397,58 @@ impl App {
 
     /// One window per display, each with the room baked to its own shape.
     fn rebuild_walls(&mut self) {
-        self.walls.iter().for_each(Wall::close);
-        self.walls.clear();
-        for screen in NSScreen::screens(self.mtm).iter() {
-            let id = lockscreen::display_id(&screen);
-            if let Some(wall) = Wall::new(self.mtm, &self.gpu, &screen, id) {
-                self.walls.push(wall);
-            }
+        // The system says that displays have changed a good deal more often
+        // than they do.
+        let screens = NSScreen::screens(self.mtm);
+        let now: Vec<String> = screens.iter().map(|s| wall::describe(&s)).collect();
+        if now == self.screens {
+            return;
         }
+        self.screens = now;
+        self.walls.iter().for_each(Wall::close);
+        self.walls = screens.iter().filter_map(|screen| Wall::new(self.mtm, &self.gpu, &screen)).collect();
+        // Frames were being called for by a display that may be gone.
+        self.pulse = None;
         self.room.clear();
         self.apply_scene();
-        self.update_captions();
+        self.look_up();
     }
 
-    /// Build whichever room should be on screen now, unless it already is.
+    /// Ask for whichever room should be on screen now, unless it already is.
     fn apply_scene(&mut self) {
-        let press = pressing::find(&prefs::pressing_id());
-        let (preset, slot) = if prefs::follows_clock() {
-            // The hour is rounded to the half, so the room is rebuilt at
-            // most twice an hour as the sun moves.
-            let hour = (time::hour_now() * 2.0).round() / 2.0;
-            (time::scene(hour), format!("@{hour}"))
-        } else {
-            (presets::get(&prefs::scene_id()), String::new())
-        };
-        let room = format!("{}{slot}/{}", preset.id, press.id);
+        let press = prefs::pressing_id();
+        let clock = prefs::follows_clock();
+        // The hour is rounded to the half, so the room changes at most twice
+        // an hour as the sun moves.
+        let hour = (time::hour_now() * 2.0).round() / 2.0;
+        let preset = if clock { time::scene(hour) } else { presets::get(&prefs::scene_id()) };
+        let room = format!("{}{}/{press}", preset.id, if clock { format!("@{hour}") } else { String::new() });
         if room == self.room || self.walls.is_empty() {
             return;
         }
+        // Not before it is needed: one of the user's own is read from disk.
+        let press = pressing::find(&press);
+        // The sun moves on more slowly than anybody changes their mind.
+        let secs = if clock && self.active_scene() == preset.id { 6.0 } else { 0.7 };
         self.room = room;
-        self.placement = preset.lyrics;
-        let built = scene::build(&preset, &press);
-        let pose = self.wanted_pose();
-        let (w, h) = self.walls[0].bake_size();
-        let stage = Stage::new(&self.gpu, built, w, h);
-        // Whatever was half baked is not thrown away: it carries on in the
-        // background, and a room that was being made there is picked up
-        // from where it had got to.
-        let leftover = self.walls[0].take_unfinished();
-        for (i, wall) in self.walls.iter_mut().enumerate() {
-            let (w, h) = wall.bake_size();
-            let sized = stage.resized(w, h);
-            let key = cache::key(&sized);
-            let resume = match self.ahead.take() {
-                Some((_, job, k)) if i == 0 && k == key => Some(job),
-                other => {
-                    self.ahead = other;
-                    None
-                }
-            };
-            wall.set_stage(&self.gpu, sized, pose, preset.lyrics, preset.name, resume);
+        let mut now = vec![];
+        for wall in &mut self.walls {
+            let want = Want::new(&preset, &press, wall.bake_size());
+            wall.expect(&want.key, preset.name, preset.lyrics, secs);
+            now.push(want);
         }
-        if leftover.is_some() {
-            self.ahead = leftover;
-            self.ahead_touched = Instant::now();
-        }
-        self.ahead_queue = presets::all().iter().map(|p| p.id).filter(|id| *id != preset.id).collect();
+        // Changing scene should be a dissolve, not a wait, and the only way
+        // to have a room ready is to have made it already.
+        let size = self.walls[0].bake_size();
+        let later = if clock {
+            [0.5, 1.0].map(|ahead| Want::new(&time::scene((hour + ahead) % 24.0), &press, size)).into()
+        } else {
+            presets::all().iter().filter(|p| p.id != preset.id).map(|p| Want::new(p, &press, size)).collect()
+        };
+        self.darkroom.order(now, later);
         self.lock_dirty(4.0);
         // A pressing can carry its own label; otherwise the label is the cover.
-        self.art.label = match press.label.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| nowplaying::decode_image(&b)) {
+        self.deck.label = match press.label.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| nowplaying::decode_image(&b)) {
             Some(img) => Arc::new(self.gpu.art(&nowplaying::square(img, 1024))),
             None => self.cover.clone(),
         };
@@ -367,44 +458,11 @@ impl App {
         self.room.split(['@', '/']).next().unwrap_or("daylight").to_string()
     }
 
-    /// Where the arm should be: on the record while it plays, and back on
-    /// its rest the moment the music stops.
-    fn wanted_pose(&self) -> ArmPose {
-        match &self.playing {
-            Some(np) if np.is_playing || prefs::spin_when_paused() => {
-                let step = ((np.progress() as f32).clamp(0.0, 0.999) * ARM_STEPS).floor();
-                ArmPose::Playing((step + 0.5) / ARM_STEPS)
-            }
-            _ => ArmPose::Parked,
-        }
-    }
-
-    /// Bake the rooms that are not on screen, one at a time, while nothing
-    /// else wants the GPU. Changing scene should be a dissolve, not a wait,
-    /// and the only way to have a room ready is to have made it already.
-    fn bake_ahead(&mut self, budget: Duration, tile: f32) {
-        if let Some((stage, job, key)) = self.ahead.as_mut() {
-            self.ahead_touched = Instant::now();
-            job.tile_secs = tile;
-            job.step(&self.gpu, stage, budget);
-            if job.done() {
-                cache::save(&self.gpu, key, &job.resolved(&self.gpu, stage), job.pose());
-                self.ahead = None;
-            }
-            return;
-        }
-        let Some(wall) = self.walls.first() else { return };
-        let (w, h) = wall.bake_size();
-        let press = pressing::find(&prefs::pressing_id());
-        while let Some(id) = self.ahead_queue.pop() {
-            let stage = Stage::new(&self.gpu, scene::build(&presets::get(id), &press), w, h);
-            let key = cache::key(&stage);
-            if !cache::has(&key) {
-                let job = Job::full(&self.gpu, &stage, ArmPose::Parked, wall::FINISHED);
-                self.ahead = Some((stage, job, key));
-                return;
-            }
-        }
+    /// How far through a side the stylus should be, or None when the arm
+    /// should be on its rest.
+    fn groove(&self) -> Option<f32> {
+        let on = |np: &&NowPlaying| np.is_playing || prefs::spin_when_paused();
+        self.playing.as_ref().filter(on).map(|np| np.progress() as f32)
     }
 
     // MARK: What is playing
@@ -420,8 +478,9 @@ impl App {
                 self.playing = np;
                 self.refresh_ui();
                 self.update_captions();
+                self.pace_monitor();
             }
-            Event::Artwork(img) => self.set_cover(img),
+            Event::Artwork(img) => self.get_cover_ready(img),
             Event::Lyrics(lyrics) => {
                 // A lookup can take seconds; the record may have changed.
                 self.lyrics = lyrics.filter(|l| l.track_key() == self.track);
@@ -435,23 +494,45 @@ impl App {
         }
     }
 
+    /// A cover has to be drawn if there is none, and copied out in every size
+    /// before the GPU can use it. That takes longer than a frame does, so it
+    /// is not done here.
+    fn get_cover_ready(&mut self, img: Option<Image>) {
+        self.covers_asked += 1;
+        let (nth, tx, gpu) = (self.covers_asked, self.cover_tx.clone(), self.gpu.clone());
+        let name = if self.track.is_empty() { "spindle".to_string() } else { self.track.clone() };
+        std::thread::spawn(move || {
+            let img = img.unwrap_or_else(|| cover::cover(&name, 1024));
+            let tex = Arc::new(gpu.art(&img));
+            // Nobody listening means the app is on its way out.
+            if tx.send((nth, tex, Arc::new(nowplaying::square(img, 168)))).is_ok() {
+                nudge();
+            }
+        });
+    }
+
     /// A new record goes on: its cover becomes the sleeve and the label,
     /// and the one that was playing joins the stack.
-    fn set_cover(&mut self, img: Option<Image>) {
-        let img = img.unwrap_or_else(|| cover::cover(if self.track.is_empty() { "spindle" } else { &self.track }, 1024));
-        let tex = Arc::new(self.gpu.art(&img));
-        self.cover_small = Arc::new(nowplaying::square(img, 168));
-        self.art.last = std::mem::replace(&mut self.cover, tex.clone());
-        if Arc::ptr_eq(&self.art.label, &self.art.sleeve) {
-            self.art.label = tex.clone();
+    fn set_cover(&mut self, (nth, tex, small): Cover) {
+        // One for a track that has been skipped since is of no use.
+        if nth != self.covers_asked {
+            return;
         }
-        self.art.sleeve = tex;
-        self.walls.iter_mut().for_each(Wall::art_changed);
+        // Dissolve to it rather than cut.
+        for wall in &mut self.walls {
+            wall.dissolve(&self.gpu, &self.deck, 0.9);
+        }
+        self.cover_small = small;
+        self.deck.last = std::mem::replace(&mut self.cover, tex.clone());
+        if Arc::ptr_eq(&self.deck.label, &self.deck.sleeve) {
+            self.deck.label = tex.clone();
+        }
+        self.deck.sleeve = tex;
         self.lock_dirty(3.0);
         self.refresh_ui();
     }
 
-    fn update_captions(&self) {
+    fn update_captions(&mut self) {
         let show_info = prefs::show_track_info();
         let show_lyrics = prefs::show_lyrics();
         let caption = self.playing.as_ref().filter(|_| show_info).map(|np| {
@@ -466,9 +547,23 @@ impl App {
             (Some(np), Some(lyrics)) if show_lyrics => Some(lyrics.window(np.elapsed(), np.duration)),
             _ => None,
         };
+        self.line = self.current_line();
         for wall in &self.walls {
             wall.set_caption(caption.as_ref().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())));
             wall.set_lyrics(lyric);
+        }
+    }
+
+    /// The line of the lyrics that is being sung, by its number.
+    fn current_line(&self) -> Option<usize> {
+        let np = self.playing.as_ref()?;
+        self.lyrics.as_ref().map(|l| l.line_index(np.elapsed(), np.duration))
+    }
+
+    /// Keep the words in step with the music.
+    fn follow_lyrics(&mut self) {
+        if self.line != self.current_line() {
+            self.update_captions();
         }
     }
 
@@ -542,7 +637,7 @@ impl App {
         }
         self.update_captions();
         self.refresh_ui();
-        self.set_interval(1.0 / 60.0);
+        self.stir();
     }
 
     // MARK: The lock screen
@@ -562,7 +657,7 @@ impl App {
             }
         }
         let now = Instant::now();
-        if !self.lock_wanted || self.lock_after > now || !self.walls.iter().all(|w| w.finished() && !w.busy()) {
+        if !self.lock_wanted || self.lock_after > now || !self.walls.iter().all(Wall::finished) {
             return;
         }
         // Not again until something changes.
@@ -570,139 +665,164 @@ impl App {
         let Some(dir) = lockscreen::directory() else { return };
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         self.lock_files.clear();
-        for wall in &self.walls {
-            let Some(img) = wall.snapshot(&self.gpu) else { continue };
+        for wall in &mut self.walls {
+            let Some(still) = wall.portrait(&self.gpu, &self.deck) else { continue };
             let path = dir.join(format!("{}-{stamp}.png", wall.display));
-            let (tx, display) = (self.lock_tx.clone(), wall.display.clone());
+            let (tx, gpu, display) = (self.lock_tx.clone(), self.gpu.clone(), wall.display.clone());
             // Compressing a full-screen PNG takes long enough to drop frames.
-            std::thread::spawn(move || match crate::cli::write_png(&img, &path) {
+            std::thread::spawn(move || match crate::cli::write_png(&gpu.read(&still), &path) {
                 Ok(()) => drop(tx.send((display, path))),
                 Err(e) => crate::log::warn(&format!("lock screen still: {e}")),
             });
         }
     }
 
-    // MARK: The clock
+    // MARK: Frames
 
-    fn set_interval(&mut self, seconds: f64) {
-        if (seconds - self.interval).abs() < 1e-6 {
-            return;
-        }
-        if let Some(timer) = self.timer.take() {
-            timer.invalidate();
-        }
-        self.interval = seconds;
-        DELEGATE.with(|d| {
-            let d = d.borrow();
-            let Some(delegate) = d.as_ref() else { return };
-            let timer = unsafe { NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(seconds, delegate, sel!(tick:), None, true) };
-            // Common modes, so the record keeps turning while a menu is open.
-            unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
-            self.timer = Some(timer);
-        });
-    }
+    /// Bring the walls up to date for `at`, on the clock displays go by, and
+    /// see to it that there is another frame if anything is still moving.
+    fn frame(&mut self, at: f64) {
+        // The first after a rest follows on from nothing.
+        let dt = if self.pulse.is_some() { (at - self.last_frame).clamp(0.0, 0.1) as f32 } else { 1.0 / 60.0 };
+        self.last_frame = at;
 
-    fn tick(&mut self) {
-        let now = Instant::now();
-        // A long gap is the machine having slept, not the record having spun.
-        let dt = (now - self.last_tick).as_secs_f32().min(0.25);
-        self.last_tick = now;
-        self.frame = self.frame.wrapping_add(1);
-
-        self.drain_actions();
-        self.ui.poll();
-        for event in self.monitor.drain() {
-            self.handle(event);
-        }
-
-        let visible = self.walls.iter().any(Wall::visible);
-        if visible == self.hidden {
-            self.hidden = !visible;
-            // Nobody is looking: ask the music apps far less often.
-            self.monitor.set_interval(if visible { 2.0 } else { 10.0 });
-            if visible {
-                self.monitor.refresh();
-            }
-        }
-
-        if now.duration_since(self.last_second).as_secs_f32() >= 1.0 {
-            self.last_second = now;
-            if let Some(latest) = self.monitor.latest() {
-                if self.playing.as_ref().is_some_and(|np| np.track_key() == latest.track_key()) {
-                    self.playing = Some(latest);
+        let groove = self.groove();
+        let was = self.cue.pose();
+        self.deck.swinging = !self.saving && self.cue.step(groove, dt);
+        if self.saving {
+            self.cue.jump(groove);
+            // On to the record or off it is a long way to go in no time.
+            if (self.cue.pose().lift - was.lift).abs() > 1e-4 {
+                for wall in &mut self.walls {
+                    wall.dissolve(&self.gpu, &self.deck, 0.7);
                 }
             }
-            if prefs::follows_clock() {
-                self.apply_scene();
-            }
-            self.spare = power_to_spare();
-            if self.ahead.is_some() && now.duration_since(self.ahead_touched) > LEFTOVER {
-                self.ahead = None;
-            }
-            if prefs::show_lyrics() && self.lyrics.is_some() {
-                self.update_captions();
-            }
-            self.update_lock_screen();
         }
+        self.deck.pose = self.cue.pose();
 
-        // Low Power Mode is the user saying what matters more. The room
-        // stays; the motion goes.
-        let saving = NSProcessInfo::processInfo().isLowPowerModeEnabled();
-        let turning = !saving && self.playing.as_ref().is_some_and(|np| np.is_playing || prefs::spin_when_paused());
-        let target = if turning { 1.0 } else { 0.0 };
+        let target = if groove.is_some() && !self.saving { 1.0 } else { 0.0 };
         let tau = if target > self.speed { SPIN_UP } else { COAST };
         self.speed += (target - self.speed) * (1.0 - (-dt / tau).exp());
         if (self.speed - target).abs() < 0.002 {
             self.speed = target;
         }
-        let spinning = self.speed > 0.0;
-        self.angle = (self.angle + RPM_33 * self.speed * dt) % std::f32::consts::TAU;
+        self.deck.angle = (self.deck.angle + RPM_33 * self.speed * dt) % std::f32::consts::TAU;
+        self.deck.shutter = RPM_33 * self.speed * SHUTTER;
 
-        if !visible {
-            self.set_interval(1.0);
-            return;
+        let mut moving = self.speed > 0.0 || self.deck.swinging;
+        for wall in self.walls.iter_mut().filter(|w| w.visible()) {
+            wall.draw(&self.gpu, &self.deck, dt);
+            moving |= wall.busy();
         }
-
-        // A new room is what the user is waiting for, so it gets nearly
-        // all of every frame until it is done; the record turns a little
-        // less smoothly for those few seconds. An arm patch is nobody's
-        // hurry and takes only what is spare.
-        let urgent = self.walls.iter().any(Wall::hurried);
-        let (budget, tile) = match (urgent, spinning) {
-            (true, _) => (Duration::from_millis(26), 0.024),
-            (false, true) => (Duration::from_millis(3), 0.006),
-            (false, false) => (Duration::from_millis(11), 0.022),
+        self.follow_lyrics();
+        self.darkroom.keep_posted(self.deck.pose, moving, self.spare, self.seen);
+        self.pulse = match self.pulse.take() {
+            _ if !moving || !self.seen => None,
+            None => DELEGATE.with(|d| d.borrow().as_ref().and_then(|d| Pulse::start(self.mtm, d))),
+            running => running,
         };
-        let wanted = self.wanted_pose();
-        let mut finished = false;
-        if let Some(wall) = self.walls.iter_mut().find(|w| w.baking()) {
-            finished = wall.step(&self.gpu, budget, tile, wanted);
-        } else {
-            for wall in &mut self.walls {
-                wall.step(&self.gpu, budget, tile, wanted);
-            }
-            if self.spare && !self.walls.iter().any(Wall::baking) {
-                self.bake_ahead(budget, tile);
-            }
-        }
-        if finished {
-            self.lock_dirty(1.5);
-        }
+    }
 
-        let mut busy = spinning;
-        for wall in &mut self.walls {
-            wall.advance(&self.gpu, dt);
-            if spinning || wall.busy() {
-                wall.draw(&self.gpu, &self.art, self.angle, (self.frame % 64) as f32 * 17.0);
-            }
-            busy |= wall.busy();
+    /// Something may have changed: draw, unless frames are coming anyway.
+    fn stir(&mut self) {
+        if self.seen && self.pulse.is_none() {
+            self.frame(CACurrentMediaTime());
         }
-        busy |= self.spare && (self.ahead.is_some() || !self.ahead_queue.is_empty());
+    }
+
+    /// Take in whatever the other threads have made.
+    fn collect(&mut self) {
+        self.ui.poll();
+        for event in self.monitor.drain() {
+            self.handle(event);
+        }
+        while let Ok(cover) = self.cover_rx.try_recv() {
+            self.set_cover(cover);
+        }
+        for print in self.darkroom.collect() {
+            for wall in &mut self.walls {
+                wall.receive(&self.gpu, &self.deck, &print);
+            }
+        }
         // A new picture can move the lyric to a clearer part of the wall.
         // Every wall is asked, not just the first to say yes: asking clears it.
         if self.walls.iter_mut().map(Wall::take_text_moved).filter(|moved| *moved).count() > 0 {
             self.update_captions();
         }
-        self.set_interval(if busy { 1.0 / 60.0 } else { 0.5 });
+        self.stir();
+    }
+
+    // MARK: Chores
+
+    fn schedule_chores(&mut self) {
+        if let Some(timer) = self.chores.take() {
+            timer.invalidate();
+        }
+        let every = if self.seen { CHORES } else { CHORES_UNSEEN };
+        self.chores = DELEGATE.with(|d| {
+            let d = d.borrow();
+            let timer = unsafe { NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(every, d.as_ref()?, sel!(chores:), None, true) };
+            // None of it is urgent, so the system may put it together with
+            // whatever else it has to wake up for.
+            timer.setTolerance(every * 0.3);
+            unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+            Some(timer)
+        });
+    }
+
+    /// Notice whether anybody can see the walls. The desktop spends most of
+    /// its life covered, and nothing is drawn while it is.
+    fn look_up(&mut self) {
+        let seen = self.walls.iter().any(Wall::visible);
+        if seen == self.seen {
+            return;
+        }
+        self.seen = seen;
+        self.schedule_chores();
+        self.pace_monitor();
+        if seen {
+            self.monitor.look();
+            // Whatever the arm did meanwhile, it has done.
+            self.cue.jump(self.groove());
+            self.stir();
+        } else {
+            self.pulse = None;
+            self.walls.iter_mut().for_each(Wall::settle);
+            self.darkroom.keep_posted(self.deck.pose, false, self.spare, false);
+        }
+    }
+
+    /// Ask the music apps no more often than it matters. They say so
+    /// themselves when they start, stop or change track, but not when
+    /// somebody jumps to another part of one.
+    fn pace_monitor(&self) {
+        let playing = self.playing.as_ref().is_some_and(|np| np.is_playing);
+        self.monitor.set_interval(match (self.seen, playing) {
+            (true, true) => 2.0,
+            (true, false) => 5.0,
+            (false, _) => 30.0,
+        });
+    }
+
+    /// What wants looking at now and then, whether or not anything moves.
+    fn do_chores(&mut self) {
+        self.look_up();
+        self.drain_actions();
+        self.collect();
+        if let Some(latest) = self.monitor.latest() {
+            if self.playing.as_ref().is_some_and(|np| np.track_key() == latest.track_key()) {
+                self.playing = Some(latest);
+            }
+        }
+        if prefs::follows_clock() {
+            self.apply_scene();
+        }
+        self.spare = power_to_spare();
+        self.saving = NSProcessInfo::processInfo().isLowPowerModeEnabled();
+        self.darkroom.keep_posted(self.deck.pose, self.pulse.is_some(), self.spare, self.seen);
+        self.update_lock_screen();
+        self.follow_lyrics();
+        self.stir();
+        self.gpu.tidy();
     }
 }
