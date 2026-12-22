@@ -30,6 +30,18 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
+      - name: Lint
+        # Warnings are reported, not fatal: a newer toolchain on the runner
+        # should not turn the build red over a lint that did not exist
+        # yesterday. Clippy's own errors still stop it.
+        run: cargo clippy --all-targets
+
+      - name: Test
+        run: cargo test
+
+      - name: Build the renderer on its own
+        run: cargo build --no-default-features
+
       - name: Build, exercise the CLI, assemble the bundle
         run: make check
 

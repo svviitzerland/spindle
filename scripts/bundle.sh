@@ -6,7 +6,7 @@
 # through here.
 #
 #   CONFIG=release|debug   which cargo profile to bundle (default: release)
-#   VERSION=1.2.3          stamped into the Info.plist (default: leave as-is)
+#   VERSION=1.2.3          stamped into the Info.plist (default: Cargo.toml's)
 #   SIGN_IDENTITY=...      a Developer ID; unset means an ad-hoc signature
 set -euo pipefail
 
@@ -34,6 +34,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/spindle"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+# One version, in one place: a local build says what Cargo.toml says, and a
+# release says what its tag says.
+VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
 
 if [[ -n "${VERSION:-}" ]]; then
   # Strip a leading v so the tag v1.2.3 and the version 1.2.3 agree.
