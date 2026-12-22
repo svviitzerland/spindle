@@ -1,3 +1,8 @@
+// Without the app, everything only the app calls is unused by design.
+#![cfg_attr(not(feature = "app"), allow(dead_code))]
+// Measurements in metres now and then land near 1/π. They are not 1/π.
+#![allow(clippy::approx_constant)]
+
 #[cfg(feature = "app")]
 mod app;
 mod cli;

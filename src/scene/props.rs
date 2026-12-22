@@ -300,7 +300,7 @@ impl Props<'_> {
         let band: Vec<Vec3> = (0..=28)
             .map(|i| {
                 let a = PI + i as f32 / 28.0 * PI;
-                vec3(-(spread + 0.004) * a.cos() * -1.0, 0.014 + 0.004 * (a * 2.0).sin().abs(), -0.078 + 0.088 * a.sin())
+                vec3((spread + 0.004) * a.cos(), 0.014 + 0.004 * (a * 2.0).sin().abs(), -0.078 + 0.088 * a.sin())
             })
             .collect();
         self.mesh.put(tube(&band, |_| 0.0052, 10, true, shell), at);

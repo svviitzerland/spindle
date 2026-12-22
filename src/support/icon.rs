@@ -121,8 +121,8 @@ pub fn image(size: u32) -> Image {
             }
             let i = ((py * size + px) * 4) as usize;
             if cover > 0.0 {
-                for k in 0..3 {
-                    img.rgba[i + k] = (sum[k] / cover * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                for (out, total) in img.rgba[i..i + 3].iter_mut().zip(sum) {
+                    *out = (total / cover * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
             }
             img.rgba[i + 3] = (cover / (n * n) as f32 * 255.0 + 0.5) as u8;

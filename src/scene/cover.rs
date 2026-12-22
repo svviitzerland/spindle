@@ -176,8 +176,8 @@ fn paint(img: &mut Image, x0: u32, y0: u32, size: u32, f: impl Fn(f32, f32) -> R
                 }
             }
             let o = (((y0 + y) * img.w + x0 + x) * 4) as usize;
-            for i in 0..3 {
-                img.rgba[o + i] = ((acc[i] / (S * S) as f32).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
+            for (out, sum) in img.rgba[o..o + 3].iter_mut().zip(acc) {
+                *out = ((sum / (S * S) as f32).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
             }
             img.rgba[o + 3] = 255;
         }

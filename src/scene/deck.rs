@@ -97,10 +97,6 @@ impl Deck {
         self.place * mv(PIVOT.x, ARM_Y, PIVOT.y) * pose.local()
     }
 
-    pub fn spindle_world(&self) -> Vec3 {
-        self.place.transform_point3(vec3(SPINDLE.x, RECORD_TOP, SPINDLE.y))
-    }
-
     /// The volume the arm and its shadow can occupy, as corner points, so
     /// the part of the picture it can change is known in advance.
     pub fn arm_reach(&self) -> Vec<Vec3> {

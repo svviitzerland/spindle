@@ -68,31 +68,6 @@ impl Mesh {
         m
     }
 
-    pub fn with_mat(mut self, mat: u32) -> Mesh {
-        self.mat.iter_mut().for_each(|m| *m = mat);
-        self
-    }
-
-    /// Replace the material on faces whose normal points along `dir`.
-    pub fn mat_facing(mut self, dir: Vec3, min_dot: f32, mat: u32) -> Mesh {
-        for (i, t) in self.tri.iter().enumerate() {
-            let n = (self.nrm[t[0] as usize] + self.nrm[t[1] as usize] + self.nrm[t[2] as usize])
-                .normalize_or_zero();
-            if n.dot(dir) >= min_dot {
-                self.mat[i] = mat;
-            }
-        }
-        self
-    }
-
-    /// Texture coordinates straight from local x and z, in metres.
-    pub fn uv_planar_xz(mut self) -> Mesh {
-        for i in 0..self.pos.len() {
-            self.uv[i] = vec2(self.pos[i].x, self.pos[i].z);
-        }
-        self
-    }
-
     /// Drop slivers and make every triangle wind the way its normals face.
     pub fn finish(mut self) -> Mesh {
         let mut tri = Vec::with_capacity(self.tri.len());
@@ -398,18 +373,6 @@ pub fn sheet(nu: usize, nv: usize, f: impl Fn(f32, f32) -> Vec3, mat: u32) -> Me
     m.finish()
 }
 
-/// A flat rectangle in the ground plane, facing up, centred on the origin.
-pub fn plane(w: f32, d: f32, mat: u32) -> Mesh {
-    let mut m = Mesh::new();
-    let (x, z) = (w * 0.5, d * 0.5);
-    let a = m.vert(vec3(-x, 0.0, z), Vec3::Y, vec2(-x, z));
-    let b = m.vert(vec3(x, 0.0, z), Vec3::Y, vec2(x, z));
-    let c = m.vert(vec3(x, 0.0, -z), Vec3::Y, vec2(x, -z));
-    let d = m.vert(vec3(-x, 0.0, -z), Vec3::Y, vec2(-x, -z));
-    m.quad(a, b, c, d, mat);
-    m.finish()
-}
-
 // MARK: Placement helpers
 
 pub fn mv(x: f32, y: f32, z: f32) -> Mat4 {
@@ -423,7 +386,4 @@ pub fn rot_y(a: f32) -> Mat4 {
 }
 pub fn rot_z(a: f32) -> Mat4 {
     Mat4::from_rotation_z(a)
-}
-pub fn scale(x: f32, y: f32, z: f32) -> Mat4 {
-    Mat4::from_scale(vec3(x, y, z))
 }
