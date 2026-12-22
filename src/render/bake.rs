@@ -219,6 +219,7 @@ pub fn bake_now(gpu: &Gpu, stage: &Stage, pose: ArmPose, quality: Quality) -> (A
 }
 
 /// Develop finished layers into an image.
+#[allow(clippy::too_many_arguments)]
 pub fn develop_image(gpu: &Gpu, stage: &Stage, layers: &Layers, bloom: &Tex, label: &Tex, sleeve: &Tex, last: &Tex, angle: f32, samples: u32) -> Image {
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let out = gpu.tex(layers.w, layers.h, format, "still");
