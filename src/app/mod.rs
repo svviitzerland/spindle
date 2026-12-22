@@ -4,6 +4,7 @@
 pub mod lockscreen;
 pub mod nowplaying;
 pub mod prefs;
+mod thumbs;
 pub mod ui;
 mod wall;
 
@@ -62,6 +63,8 @@ struct App {
     art: Art,
     /// The cover of the track before this one, for the stack beside the deck.
     cover: Arc<Tex>,
+    /// The sleeve on the deck, small, for the settings window.
+    cover_small: Arc<Image>,
     playing: Option<NowPlaying>,
     track: String,
     lyrics: Option<Lyrics>,
@@ -223,7 +226,9 @@ fn launch(mtm: MainThreadMarker) {
         }
     };
     pressing::install_guide();
-    let idle = Arc::new(gpu.art(&cover::cover("spindle", 1024)));
+    let idle_image = cover::cover("spindle", 1024);
+    let idle = Arc::new(gpu.art(&idle_image));
+    let cover_small = Arc::new(nowplaying::square(idle_image, 168));
     let cover_tex = idle.clone();
     let last = Arc::new(gpu.art(&cover::cover("low hours", 512)));
     let (lock_tx, lock_rx) = channel();
@@ -239,6 +244,7 @@ fn launch(mtm: MainThreadMarker) {
         placement: presets::get("daylight").lyrics,
         art: Art { label: idle.clone(), sleeve: idle, last },
         cover: cover_tex,
+        cover_small,
         playing: None,
         track: String::new(),
         lyrics: None,
@@ -434,6 +440,7 @@ impl App {
     fn set_cover(&mut self, img: Option<Image>) {
         let img = img.unwrap_or_else(|| cover::cover(if self.track.is_empty() { "spindle" } else { &self.track }, 1024));
         let tex = Arc::new(self.gpu.art(&img));
+        self.cover_small = Arc::new(nowplaying::square(img, 168));
         self.art.last = std::mem::replace(&mut self.cover, tex.clone());
         if Arc::ptr_eq(&self.art.label, &self.art.sleeve) {
             self.art.label = tex.clone();
@@ -441,6 +448,7 @@ impl App {
         self.art.sleeve = tex;
         self.walls.iter_mut().for_each(Wall::art_changed);
         self.lock_dirty(3.0);
+        self.refresh_ui();
     }
 
     fn update_captions(&self) {
@@ -465,7 +473,12 @@ impl App {
     }
 
     fn refresh_ui(&self) {
-        self.ui.refresh(&ui::State { active_scene: self.active_scene(), playing: self.playing.clone(), denied: self.denied });
+        self.ui.refresh(&ui::State {
+            active_scene: self.active_scene(),
+            playing: self.playing.clone(),
+            cover: Some(self.cover_small.clone()),
+            denied: self.denied,
+        });
     }
 
     // MARK: The user
@@ -597,6 +610,7 @@ impl App {
         self.frame = self.frame.wrapping_add(1);
 
         self.drain_actions();
+        self.ui.poll();
         for event in self.monitor.drain() {
             self.handle(event);
         }
