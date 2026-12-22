@@ -40,6 +40,8 @@ pub fn key(stage: &Stage) -> String {
     fnv(&mut h, bytemuck::cast_slice(&built.mats));
     for mesh in [&built.fixed, &built.arm] {
         fnv(&mut h, bytemuck::cast_slice(&mesh.pos));
+        fnv(&mut h, bytemuck::cast_slice(&mesh.nrm));
+        fnv(&mut h, bytemuck::cast_slice(&mesh.uv));
         fnv(&mut h, bytemuck::cast_slice(&mesh.tri));
         fnv(&mut h, bytemuck::cast_slice(&mesh.mat));
     }
