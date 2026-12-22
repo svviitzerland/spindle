@@ -72,10 +72,15 @@ appears at once.
 
 ## Privacy
 
-Nothing leaves your Mac unless you turn on **Look lyrics up online**. That
-sends the track name, artist, album and length to `lrclib.net` so it can find
-the words. It is off until you switch it on, and it is the only thing in
-Spindle that talks to anything.
+Spindle reads the track and its cover from Music and Spotify on your Mac.
+Music hands the cover over directly. Spotify gives an address for it instead,
+so that one picture is downloaded from Spotify, over https, exactly as the
+Spotify app itself does.
+
+Nothing about you or what you play is sent anywhere unless you turn on
+**Look lyrics up online**. That sends the track name, artist, album and
+length to `lrclib.net` so it can find the words. It is off until you switch
+it on.
 
 Lyrics are marked experimental: whether a track has any, and whether the
 lines are timed, depends entirely on what the database holds for it.
@@ -117,6 +122,14 @@ target/release/spindle render --scene lamplight --size 3840x2160 --out ~/Desktop
 target/release/spindle contact --out ~/Desktop/every-scene.png
 target/release/spindle scenes
 ```
+
+`make test` runs the unit tests and the lints.
+
+To record the picture at the top of this page from a real desktop, start
+Spindle and run `make hero`: it counts down while you clear
+the desktop and records forty seconds. Press play straight away: the first
+ten seconds are dropped, so the gif opens with the record already turning.
+It writes `docs/hero.gif`. `make hero PLAY=music` presses play for you.
 
 The original Swift and SceneKit version is kept on the
 [`swift`](../../tree/swift) branch.

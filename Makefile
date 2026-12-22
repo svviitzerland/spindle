@@ -8,7 +8,7 @@ CARGO  := cargo build $(if $(filter release,$(CONFIG)),--release,)
 # The oldest macOS the app promises to run on; keep in step with Info.plist.
 export MACOSX_DEPLOYMENT_TARGET ?= 13.0
 
-.PHONY: all build universal app dmg run stop render contact icon check clean
+.PHONY: all build universal app dmg run stop render contact icon hero test check clean
 
 all: app
 
@@ -55,6 +55,16 @@ contact: build
 
 icon: build
 	$(BIN) icon --out dist/icon
+
+## Record the desktop and turn it into the README's docs/hero.gif.
+##   make hero DURATION=40 SKIP=10 PLAY=music
+hero:
+	./scripts/hero.sh
+
+## Unit tests and lints.
+test:
+	cargo test
+	cargo clippy --all-targets
 
 ## What CI runs: build, exercise the CLI, assemble and verify the bundle.
 check: build

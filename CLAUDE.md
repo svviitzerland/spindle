@@ -10,7 +10,9 @@ path traced on the GPU with `wgpu` (Metal) and WGSL.
 
 ```sh
 make run      # build, assemble dist/Spindle.app, relaunch
-make check    # what CI runs: build + CLI + bundle + codesign verify
+make test     # cargo test + cargo clippy
+make check    # build + CLI + bundle + codesign verify; CI runs both
+make hero     # record the desktop into docs/hero.gif (scripts/hero.sh)
 make dmg      # package a disk image
 make stop     # quit a running copy
 ```
@@ -69,8 +71,8 @@ Traps worth knowing before you touch lighting:
   through `sheer` materials. Any other thin, bright thing in front of a small
   light will be a field of fireflies.
 - **Anything that changes the picture changes the cache key** (`cache::key`
-  hashes geometry, materials, lights, camera and the tracer source). If you add
-  an input to the picture, add it there.
+  hashes geometry, normals, UVs, materials, lights, camera and the tracer
+  source). If you add an input to the picture, add it there.
 
 ## Commits
 
