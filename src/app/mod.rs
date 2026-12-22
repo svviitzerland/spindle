@@ -52,7 +52,6 @@ struct App {
     walls: Vec<Wall>,
     /// What the room on screen was built from, to tell when it must be rebuilt.
     room: String,
-    stage: Option<Stage>,
     placement: scene::TextPlacement,
 
     art: Art,
@@ -103,6 +102,18 @@ define_class!(
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _note: &NSNotification) {
             launch(MainThreadMarker::from(self));
+        }
+
+        /// Quitting, logging out and shutting down all come through here.
+        /// The lock screen option borrowed the desktop picture; give it
+        /// back, so what is left behind is the wallpaper that was there
+        /// before and not a still of a room nobody is drawing any more. It
+        /// is taken again the next time the app starts.
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _note: &NSNotification) {
+            if prefs::lock_screen() {
+                lockscreen::restore(MainThreadMarker::from(self));
+            }
         }
 
         /// There is no window and no Dock icon, so opening the app a second
@@ -191,7 +202,6 @@ fn launch(mtm: MainThreadMarker) {
         monitor,
         walls: vec![],
         room: String::new(),
-        stage: None,
         placement: presets::get("daylight").lyrics,
         art: Art { label: idle.clone(), sleeve: idle, last },
         cover: cover_tex,
@@ -249,10 +259,8 @@ impl App {
     fn rebuild_walls(&mut self) {
         self.walls.iter().for_each(Wall::close);
         self.walls.clear();
-        let screens = NSScreen::screens(self.mtm);
-        let ids = lockscreen::displays(self.mtm);
-        for (i, screen) in screens.iter().enumerate() {
-            let id = ids.get(i).map(|d| d.id.clone()).unwrap_or_else(|| format!("screen-{i}"));
+        for screen in NSScreen::screens(self.mtm).iter() {
+            let id = lockscreen::display_id(&screen);
             if let Some(wall) = Wall::new(self.mtm, &self.gpu, &screen, id) {
                 self.walls.push(wall);
             }
@@ -290,7 +298,7 @@ impl App {
         for (i, wall) in self.walls.iter_mut().enumerate() {
             let (w, h) = wall.bake_size();
             let sized = stage.resized(w, h);
-            let key = Wall::key_for(&sized);
+            let key = cache::key(&sized);
             let resume = match self.ahead.take() {
                 Some((_, job, k)) if i == 0 && k == key => Some(job),
                 other => {
@@ -300,7 +308,6 @@ impl App {
             };
             wall.set_stage(&self.gpu, sized, pose, preset.lyrics, preset.name, resume);
         }
-        self.stage = Some(stage);
         if leftover.is_some() {
             self.ahead = leftover;
         }
@@ -372,7 +379,8 @@ impl App {
             }
             Event::Artwork(img) => self.set_cover(img),
             Event::Lyrics(lyrics) => {
-                self.lyrics = lyrics;
+                // A lookup can take seconds; the record may have changed.
+                self.lyrics = lyrics.filter(|l| l.track_key() == self.track);
                 self.update_captions();
             }
             Event::Denied(source) => {
@@ -635,7 +643,8 @@ impl App {
         }
         busy |= self.ahead.is_some() || (!saving && !self.ahead_queue.is_empty());
         // A new picture can move the lyric to a clearer part of the wall.
-        if self.walls.iter_mut().fold(false, |any, w| w.take_text_moved() || any) {
+        // Every wall is asked, not just the first to say yes: asking clears it.
+        if self.walls.iter_mut().map(Wall::take_text_moved).filter(|moved| *moved).count() > 0 {
             self.update_captions();
         }
         self.set_interval(if busy { 1.0 / 60.0 } else { 0.5 });

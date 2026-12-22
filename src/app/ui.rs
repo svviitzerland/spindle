@@ -6,8 +6,6 @@
 //! controls are then redrawn from what the preferences actually say, so a
 //! control can never drift from the thing it claims to show.
 
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
@@ -168,7 +166,8 @@ fn represented_id(item: &NSMenuItem) -> Option<String> {
 pub struct Ui {
     mtm: MainThreadMarker,
     target: Retained<Target>,
-    status_item: Retained<NSStatusItem>,
+    /// Never read, but the item leaves the menu bar when this is dropped.
+    _status_item: Retained<NSStatusItem>,
     /// One per scene, in the order of `presets::all()`, so the tick can be
     /// moved without rebuilding a menu that may be open.
     scene_items: Vec<(&'static str, Retained<NSMenuItem>)>,
@@ -211,15 +210,15 @@ impl Ui {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&menu_item(mtm, "Open Records Folder…", Some(sel!(openRecordsFolder:)), "", &target));
         menu.addItem(&menu_item(mtm, "Settings…", Some(sel!(openSettings:)), ",", &target));
-        // Reported rather than sent straight to the application, so the app
-        // can put the desktop back the way it found it before it goes.
+        // Reported rather than sent straight to the application, so it goes
+        // through the same door as everything else the user asks for.
         menu.addItem(&menu_item(mtm, "Quit Spindle", Some(sel!(quit:)), "q", &target));
         status_item.setMenu(Some(&menu));
 
         let ui = Ui {
             mtm,
             target,
-            status_item,
+            _status_item: status_item,
             scene_items,
             settings: RefCell::new(None),
             state: RefCell::new(State { active_scene: prefs::active_scene_id(), playing: None, denied: None }),

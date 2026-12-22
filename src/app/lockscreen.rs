@@ -13,8 +13,6 @@
 //! This changes a system setting, so it is off by default, and the previous
 //! wallpaper is remembered and put back when it is turned off.
 
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 
 use objc2::rc::Retained;
@@ -28,31 +26,6 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use super::prefs;
 use crate::log;
 use crate::scene::pressing;
-
-pub struct Display {
-    /// The screen number as a decimal string, which is stable across
-    /// relaunches where a screen object is not. "main" if it has none.
-    pub id: String,
-    /// Native resolution: the frame in points times the backing scale.
-    pub pixels: (u32, u32),
-}
-
-pub fn displays(mtm: MainThreadMarker) -> Vec<Display> {
-    NSScreen::screens(mtm)
-        .iter()
-        .map(|screen| {
-            let frame = screen.frame();
-            let scale = screen.backingScaleFactor();
-            Display {
-                id: display_id(&screen),
-                pixels: (
-                    (frame.size.width * scale).round().max(1.0) as u32,
-                    (frame.size.height * scale).round().max(1.0) as u32,
-                ),
-            }
-        })
-        .collect()
-}
 
 /// Where the rendered stills are kept.
 pub fn directory() -> Option<PathBuf> {
@@ -148,7 +121,9 @@ fn prune(keep: &[&Path]) {
     }
 }
 
-fn display_id(screen: &NSScreen) -> String {
+/// The screen number as a decimal string, which is stable across relaunches
+/// where a screen object is not. "main" if it has none.
+pub fn display_id(screen: &NSScreen) -> String {
     let number = screen
         .deviceDescription()
         .objectForKey(&NSString::from_str("NSScreenNumber"))

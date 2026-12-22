@@ -6,8 +6,6 @@
 //!
 //! The keys are the ones earlier versions wrote, so settings carry over.
 
-#![allow(dead_code)]
-
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::msg_send;

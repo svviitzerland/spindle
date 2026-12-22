@@ -304,7 +304,7 @@ impl Wall {
         self.poses.clear();
         self.small = None;
         self.key = cache::key(&stage);
-        self.place(placement);
+        self.placement = placement;
         // A room baked before comes straight back off the disk.
         if let Some((layers, held, samples)) = cache::load(gpu, &self.key, stage.w, stage.h) {
             self.bloom = Some(gpu.bloom(&layers, stage.built.look.exposure));
@@ -336,10 +336,6 @@ impl Wall {
         Some((self.stage.clone()?, job, self.key.clone()))
     }
 
-    pub fn key_for(stage: &Stage) -> String {
-        cache::key(stage)
-    }
-
     /// Say that a room is on its way, and how far along. Without this a
     /// change of scene looks, for some seconds, like nothing happened.
     fn show_progress(&mut self) {
@@ -364,12 +360,6 @@ impl Wall {
         let x = self.points.0 - 40.0 - size.width;
         self.status.setFrame(NSRect::new(NSPoint::new(x, self.inset.1 + 40.0), size));
         self.status.setHidden(false);
-    }
-
-    fn place(&mut self, placement: TextPlacement) {
-        if placement != self.placement {
-            self.placement = placement;
-        }
     }
 
     /// `SPINDLE_STATS=1` prints how long each stage of a new room took.
@@ -618,8 +608,6 @@ impl Wall {
     pub fn take_text_moved(&mut self) -> bool {
         std::mem::take(&mut self.text_moved)
     }
-
-    // MARK: Captions
 
     /// The small caption in the corner. Deliberately plain: it should read
     /// as part of the desktop, not as a window someone forgot to close.
