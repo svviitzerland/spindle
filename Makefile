@@ -8,7 +8,7 @@ CARGO  := cargo build $(if $(filter release,$(CONFIG)),--release,)
 # The oldest macOS the app promises to run on; keep in step with Info.plist.
 export MACOSX_DEPLOYMENT_TARGET ?= 13.0
 
-.PHONY: all build universal app dmg run stop render contact icon hero test check clean
+.PHONY: all build universal app dmg run stop render contact icon hero video test check clean
 
 all: app
 
@@ -60,6 +60,11 @@ icon: build
 ##   make hero DURATION=40 SKIP=10 PLAY=music
 hero:
 	./scripts/hero.sh
+
+## The same recording as a sharp video, for anywhere that takes one.
+##   make video DURATION=40 SKIP=10 PLAY=spotify
+video:
+	OUT=dist/spindle.mp4 ./scripts/hero.sh
 
 ## Unit tests and lints.
 test:
