@@ -233,14 +233,27 @@ fn fs_fold(in: VsOut) -> @location(0) vec4f {
     return vec4f(sharp + glow * tone, 1.0);
 }
 
-// A patch laid over the picture it belongs to, soft at the edges.
-// `base_tex` is the picture, `bloom_tex` the patch, `c.rect` where it goes.
+// How much of a patch shows at `q`, a pixel of it: all of it in the middle,
+// fading to none at its edges so that no seam can be seen. An edge that is
+// also the edge of the picture does not fade: there is nothing beyond it to
+// blend into, and what the patch holds there would be lost.
+fn feather(q: vec2f) -> f32 {
+    let far = 1e6;
+    let left = select(q.x, far, c.rect.x <= 0.0);
+    let top = select(q.y, far, c.rect.y <= 0.0);
+    let right = select(c.rect.z - q.x, far, c.rect.x + c.rect.z >= c.size.x);
+    let bottom = select(c.rect.w - q.y, far, c.rect.y + c.rect.w >= c.size.y);
+    return smoothstep(0.0, 24.0, min(min(left, top), min(right, bottom)));
+}
+
+// A patch laid over the picture it belongs to. `base_tex` is the picture,
+// `bloom_tex` the patch, `c.rect` where it goes and `c.size.xy` the size of
+// the picture.
 @fragment
 fn fs_commit(in: VsOut) -> @location(0) vec4f {
     let q = floor(in.pos.xy);
-    let edge = min(min(q.x, q.y), min(c.rect.z - q.x, c.rect.w - q.y));
     let under = textureLoad(base_tex, vec2i(q + c.rect.xy), 0);
-    return mix(under, textureLoad(bloom_tex, vec2i(q), 0), smoothstep(0.0, 24.0, edge));
+    return mix(under, textureLoad(bloom_tex, vec2i(q), 0), feather(q));
 }
 
 @fragment
@@ -255,8 +268,7 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     if c.art.w > 0.0 {
         let q = vec2f(px) - c.rect.xy;
         if q.x >= 0.0 && q.y >= 0.0 && q.x < c.rect.z && q.y < c.rect.w {
-            let edge = min(min(q.x, q.y), min(c.rect.z - q.x, c.rect.w - q.y));
-            let k = smoothstep(0.0, 24.0, edge) * c.art.w;
+            let k = feather(q) * c.art.w;
             base = mix(base, textureLoad(arm_base_tex, vec2i(q), 0).rgb, k);
             art = mix(art, textureLoad(arm_art_tex, vec2i(q), 0).rgb, k);
             u = mix(u, textureLoad(arm_uv_tex, vec2i(q), 0), k);

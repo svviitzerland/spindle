@@ -289,3 +289,69 @@ pub fn develop_image(gpu: &Gpu, stage: &Stage, layers: &Layers, bloom: &Tex, lab
     gpu.submit(enc);
     gpu.read(&out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{self, cover, presets, pressing};
+
+    /// How far apart two pictures are, inside `rect` or outside it: the
+    /// mean difference in levels of 255, and how many pixels differ by
+    /// more than noise accounts for.
+    fn differ(a: &Image, b: &Image, rect: [u32; 4], inside: bool) -> (f64, usize) {
+        let (mut sum, mut far, mut n) = (0.0, 0, 0usize);
+        for y in 0..a.h {
+            for x in 0..a.w {
+                let within = x >= rect[0] && y >= rect[1] && x < rect[0] + rect[2] && y < rect[1] + rect[3];
+                if within != inside {
+                    continue;
+                }
+                let i = ((y * a.w + x) * 4) as usize;
+                let d = (0..3).map(|c| a.rgba[i + c].abs_diff(b.rgba[i + c])).max().unwrap_or(0);
+                sum += d as f64;
+                far += (d > 24) as usize;
+                n += 1;
+            }
+        }
+        (sum / n.max(1) as f64, far)
+    }
+
+    /// Moving the arm re-bakes only the part of the frame it can reach.
+    /// That is sound only if the patch comes out as a whole bake would,
+    /// and if nothing outside it depended on where the arm was.
+    #[test]
+    fn a_patch_matches_a_whole_bake() {
+        // Tracing needs a GPU. Without one there is nothing to check.
+        let Ok(gpu) = Gpu::new() else { return };
+        // The scene whose low sun throws the arm's shadow furthest, and
+        // whose patch runs to two edges of the frame.
+        let preset = presets::find("overhead").expect("the overhead scene");
+        let stage = Stage::new(&gpu, scene::build(&preset, &pressing::black()), 640, 360);
+        let quality = Quality { passes: 16, spp: 4 };
+        let playing = ArmPose::Playing(1.0);
+        let art = gpu.art(&cover::cover("spindle", 64));
+
+        let (room, bloom) = bake_now(&gpu, &stage, ArmPose::Parked, quality);
+        let develop = |layers: &Layers| develop_image(&gpu, &stage, layers, &bloom, &art, &art, &art, 0.0);
+        let parked = develop(&room);
+        let whole = develop(&bake_now(&gpu, &stage, playing, quality).0);
+
+        let rect = stage.arm_rect();
+        let mut job = Job::region(&gpu, &stage, playing, quality, rect);
+        while !job.done() {
+            job.step(&gpu, &stage, Duration::from_secs(3600));
+        }
+        gpu.commit(&job.resolved(&gpu, &stage), &room, rect[0], rect[1]);
+        let patched = develop(&room);
+
+        // Outside the patch nothing was touched,
+        assert_eq!(differ(&patched, &parked, rect, false), (0.0, 0));
+        // and nothing needed to be: the arm's shadow does not reach there.
+        let (_, stale) = differ(&parked, &whole, rect, false);
+        assert!(stale * 2000 < (parked.w * parked.h) as usize, "{stale} pixels outside the patch depend on the arm");
+        // Inside, the patch is the whole bake over again, give or take the noise.
+        let (after, _) = differ(&patched, &whole, rect, true);
+        let (before, _) = differ(&parked, &whole, rect, true);
+        assert!(after < before * 0.5, "the patch is {after:.2} levels from a whole bake; leaving the arm where it was is {before:.2}");
+    }
+}

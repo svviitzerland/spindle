@@ -706,6 +706,7 @@ impl Gpu {
     pub fn commit(&self, patch: &Layers, into: &Layers, x: u32, y: u32) {
         let scratch = self.tex(patch.w, patch.h, HDR, "commit");
         let mut raw = CompRaw::zeroed();
+        raw.size = [into.w as f32, into.h as f32, 0.0, 0.0];
         raw.rect = [x as f32, y as f32, patch.w as f32, patch.h as f32];
         let k = &self.black;
         let pipe = self.comp_pipe(HDR, "fs_commit");

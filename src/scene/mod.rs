@@ -166,6 +166,42 @@ fn slab(mesh: &mut Mesh, lo: Vec3, hi: Vec3, mat: u32) {
     mesh.put(cbox(size.x, size.y, size.z, edge, mat), mv(centre.x, centre.y, centre.z));
 }
 
+/// Where the tonearm's shadow falls under the sun, given the corners of
+/// the arm. A low sun carries it well clear of the arm itself, and that
+/// part of the picture changes with the arm as surely as the arm does.
+/// `place` is where the deck stands.
+///
+/// Only the sun is followed. The sheets of sky and fill throw nothing sharp
+/// enough to see. A lamp's light comes in so low across the deck that where
+/// its shadows end cannot be told without tracing them: followed the same
+/// way, it trebled the patch in the lamp-lit rooms to mend a sliver.
+fn shadows(points: &[Vec3], lights: &[LightRaw], place: Mat4) -> Vec<Vec3> {
+    // Past this a shadow has run off the desk, or out of anyone's notice.
+    const FAR: f32 = 0.7;
+    let to_deck = place.inverse();
+    let mut out = vec![];
+    for light in lights.iter().filter(|light| light.pos[3] == 0.0) {
+        let sun = Vec3::from_slice(&light.pos[..3]);
+        if sun.y <= 1e-3 {
+            continue;
+        }
+        for p in points.iter().filter(|p| p.y > deck::PLINTH_TOP) {
+            // Most of the shadow lands on the deck the arm stands on.
+            let on_deck = *p - sun * ((p.y - deck::PLINTH_TOP) / sun.y);
+            let local = to_deck.transform_point3(on_deck);
+            if local.x.abs() <= deck::PLINTH_W * 0.5 && local.z.abs() <= deck::PLINTH_D * 0.5 {
+                out.push(on_deck);
+                continue;
+            }
+            // What misses the deck carries on down to the desk.
+            let foot = vec3(p.x, 0.0, p.z);
+            let fall = *p - sun * (p.y / sun.y);
+            out.push(foot + (fall - foot).clamp_length_max(FAR));
+        }
+    }
+    out
+}
+
 pub fn build(p: &Preset, pressing: &Pressing) -> Built {
     let mut m = Mats::default();
     let mut mesh = Mesh::new();
@@ -337,9 +373,13 @@ pub fn build(p: &Preset, pressing: &Pressing) -> Built {
     let focal = 0.018 / (p.fov.to_radians() * 0.5).tan();
     let camera = Camera { pos: p.cam_pos, target: p.cam_target, fov: p.fov, roll: p.roll, lens: focal / (2.0 * p.fstop) };
 
+    let mut arm_reach = d.arm_reach();
+    let cast = shadows(&arm_reach, &lights, place);
+    arm_reach.extend(cast);
+
     Built {
         fixed: mesh.finish(),
-        arm_reach: d.arm_reach(),
+        arm_reach,
         arm: d.arm,
         mats: m.0,
         lights,
