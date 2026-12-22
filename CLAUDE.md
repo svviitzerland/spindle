@@ -98,4 +98,13 @@ docs: explain the area-light intensity scale
 
 Breaking changes get a `!` before the colon and a `BREAKING CHANGE:` footer.
 
-Release tags are `vX.Y.Z` and trigger `.github/workflows/release.yml`.
+## Branches and releases
+
+Two branches. `dev` is where work lands: branch from it, merge back into it.
+`main` is what has been released, and only moves when `dev` is merged into
+it for a release.
+
+To release: set `version` in `Cargo.toml` on `dev` (`cargo build` carries it
+into `Cargo.lock`), merge `dev` into `main`, and tag that commit `vX.Y.Z`.
+The tag triggers `.github/workflows/release.yml`, which builds, signs and
+publishes the disk image.
