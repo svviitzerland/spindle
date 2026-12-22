@@ -22,7 +22,10 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationDidChangeScreenParametersNotification,
     NSScreen, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSTimer};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSProcessInfo, NSProcessInfoThermalState, NSRunLoop, NSRunLoopCommonModes,
+    NSString, NSTimer,
+};
 
 use crate::render::bake::{Job, Stage};
 use crate::render::cache;
@@ -43,6 +46,8 @@ const COAST: f32 = 1.45;
 /// How many places the arm stops at on its way across a side. Each is a
 /// small bake of its own, so a side is a handful of them and not hundreds.
 const ARM_STEPS: f32 = 6.0;
+/// How long a half-baked room is kept when nothing is working on it.
+const LEFTOVER: Duration = Duration::from_secs(120);
 
 struct App {
     mtm: MainThreadMarker,
@@ -72,8 +77,14 @@ struct App {
     interval: f64,
     hidden: bool,
 
+    /// Whether there is power to spare for work nobody is waiting on.
+    spare: bool,
     /// A room being baked for later, and the ones still to do.
     ahead: Option<(Stage, Job, String)>,
+    /// When that bake was last worked on. Half a bake is a couple of
+    /// hundred megabytes of GPU memory, too much to hold for long against
+    /// the chance of going back to it.
+    ahead_touched: Instant,
     ahead_queue: Vec<&'static str>,
 
     lock_wanted: bool,
@@ -152,6 +163,29 @@ define_class!(
     }
 );
 
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    /// "AC Power", "Battery Power" or "UPS Power", as a CFString the
+    /// caller does not own.
+    fn IOPSGetProvidingPowerSourceType(snapshot: *const std::ffi::c_void) -> *const NSString;
+}
+
+/// Rooms that are not on screen are baked ahead of time so that changing
+/// scene is a dissolve and not a wait. That is minutes of a busy GPU for
+/// something nobody asked for yet, so it is done only when it costs
+/// nothing anyone would miss: on mains power, with Low Power Mode off and
+/// the machine not already running hot.
+fn power_to_spare() -> bool {
+    let info = NSProcessInfo::processInfo();
+    if info.isLowPowerModeEnabled() || info.thermalState().0 >= NSProcessInfoThermalState::Serious.0 {
+        return false;
+    }
+    // SAFETY: passing null asks for the current state, and the string is
+    // only read while this function runs.
+    let source = unsafe { IOPSGetProvidingPowerSourceType(std::ptr::null()).as_ref() };
+    source.is_none_or(|s| s.to_string() != "Battery Power")
+}
+
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|cell| {
         let mut slot = cell.try_borrow_mut().ok()?;
@@ -218,7 +252,9 @@ fn launch(mtm: MainThreadMarker) {
         timer: None,
         interval: 0.0,
         hidden: false,
+        spare: power_to_spare(),
         ahead: None,
+        ahead_touched: now,
         ahead_queue: vec![],
         lock_wanted: prefs::lock_screen(),
         lock_after: now,
@@ -310,6 +346,7 @@ impl App {
         }
         if leftover.is_some() {
             self.ahead = leftover;
+            self.ahead_touched = Instant::now();
         }
         self.ahead_queue = presets::all().iter().map(|p| p.id).filter(|id| *id != preset.id).collect();
         self.lock_dirty(4.0);
@@ -341,6 +378,7 @@ impl App {
     /// and the only way to have a room ready is to have made it already.
     fn bake_ahead(&mut self, budget: Duration, tile: f32) {
         if let Some((stage, job, key)) = self.ahead.as_mut() {
+            self.ahead_touched = Instant::now();
             job.tile_secs = tile;
             job.step(&self.gpu, stage, budget);
             if job.done() {
@@ -583,6 +621,10 @@ impl App {
             if prefs::follows_clock() {
                 self.apply_scene();
             }
+            self.spare = power_to_spare();
+            if self.ahead.is_some() && now.duration_since(self.ahead_touched) > LEFTOVER {
+                self.ahead = None;
+            }
             if prefs::show_lyrics() && self.lyrics.is_some() {
                 self.update_captions();
             }
@@ -625,7 +667,7 @@ impl App {
             for wall in &mut self.walls {
                 wall.step(&self.gpu, budget, tile, wanted);
             }
-            if !saving && !self.walls.iter().any(Wall::baking) {
+            if self.spare && !self.walls.iter().any(Wall::baking) {
                 self.bake_ahead(budget, tile);
             }
         }
@@ -641,7 +683,7 @@ impl App {
             }
             busy |= wall.busy();
         }
-        busy |= self.ahead.is_some() || (!saving && !self.ahead_queue.is_empty());
+        busy |= self.spare && (self.ahead.is_some() || !self.ahead_queue.is_empty());
         // A new picture can move the lyric to a clearer part of the wall.
         // Every wall is asked, not just the first to say yes: asking clears it.
         if self.walls.iter_mut().map(Wall::take_text_moved).filter(|moved| *moved).count() > 0 {
