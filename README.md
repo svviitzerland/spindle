@@ -29,6 +29,7 @@ while it runs.
 | | |
 | --- | --- |
 | **Your music, on the deck** | The cover becomes the sleeve and the label. The last record you played joins the stack beside it. |
+| **A tonearm that plays** | It lifts, swings over and settles into the groove, then follows it for as long as the side lasts. Pause, and it goes back to its rest. |
 | **Light that behaves** | Every room is path traced: bounced light, soft shadows, a real lens with real blur. No flat shading, no fake glow. |
 | **Eight rooms** | From a bright morning to one lamp at midnight. Or let it follow the clock and change through the day. |
 | **Coloured pressings** | Black, clear, ruby, sea glass, bone, ember. Add your own with a small JSON file. |
@@ -66,9 +67,11 @@ The first time it runs, macOS asks whether Spindle may control Music or
 Spotify. That is how it reads the track and the cover. Allow it, and your
 album shows up on the deck.
 
-The first time you open a scene it takes a little under a minute to develop,
-and sharpens in place while it does. After that it is kept on disk and
-appears at once.
+The first time you open a scene it appears within a few seconds and sharpens
+in place. On an M5 that takes about twenty seconds; it is slower on a Mac
+without ray tracing hardware, which came with the M3. After that the scene is
+kept on disk and appears at once, and while the Mac is plugged in the others
+are got ready too.
 
 ## Privacy
 
@@ -90,19 +93,23 @@ lines are timed, depends entirely on what the database holds for it.
 Spindle is written in Rust. The room is drawn by a small path tracer that
 runs on the GPU through `wgpu` and Metal.
 
-1. **Bake.** The room does not move, so it is traced once. Light that has
-   bounced around a room is the noisy part of a traced picture and has
-   nothing sharp in it, so it is gathered on its own and smoothed by a
-   filter that stops at every edge. What is kept is three layers: the
-   picture, the light falling on the album art, and where that art is.
+1. **Bake.** The room does not move, so it is traced once, by the GPU's ray
+   tracing hardware where there is some. Light that has bounced around a
+   room is the noisy part of a traced picture and has nothing sharp in it,
+   so it is gathered on its own and smoothed by a filter that stops at every
+   edge. What is kept is three layers: the picture, the light falling on the
+   album art, and where that art is.
 2. **Keep.** The finished layers go to `~/Library/Caches/Spindle`, so the same
    room on the same display never has to be traced twice.
 3. **Develop.** Each frame is one cheap pass that lays your cover into the
-   picture, turns the label, and tone maps the result. While a record plays,
-   that pass is all that runs.
+   picture, turns the label, and tone maps the result. While a record plays
+   that is all that runs, and only over the record. When nothing moves,
+   nothing runs.
 
-The tonearm is traced separately, so moving it re-bakes only the corner of
-the frame that it and its shadow can reach.
+The tonearm does move, so it is traced separately, in eight places from its
+rest to the end of a side. Anywhere between them it is drawn from the two
+nearest, light, shadow and all, which costs next to nothing where tracing it
+again would take seconds.
 
 ## Build from source
 
