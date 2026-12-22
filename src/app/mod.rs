@@ -53,9 +53,11 @@ const RPM_33: f32 = 33.333 / 60.0 * std::f32::consts::TAU;
 /// as a video being paused.
 const SPIN_UP: f32 = 0.62;
 const COAST: f32 = 1.45;
-/// How long the shutter is open for each frame, in seconds: half of a
-/// sixtieth, as in a film camera.
-const SHUTTER: f32 = 0.5 / 60.0;
+/// Frames a second while something moves, and how many will do in Low Power
+/// Mode. The room could stand still then, but with the music playing a
+/// record that does not turn looks broken, not thrifty.
+const FRAMES: f64 = 60.0;
+const FRAMES_SAVING: f64 = 30.0;
 /// How often to do the chores, in seconds, and how often when nobody can
 /// see the walls.
 const CHORES: f64 = 1.0;
@@ -70,18 +72,19 @@ enum Pulse {
 }
 
 impl Pulse {
-    fn start(mtm: MainThreadMarker, delegate: &Delegate) -> Option<Pulse> {
+    fn start(mtm: MainThreadMarker, delegate: &Delegate, frames: f64) -> Option<Pulse> {
         let main = NSRunLoop::mainRunLoop();
         let screen = NSScreen::screens(mtm).firstObject()?;
         // Common modes, so the record keeps turning while a menu is open.
         if screen.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
             let link = unsafe { screen.displayLinkWithTarget_selector(delegate, sel!(frame:)) };
             // A display that could go faster need not: this is no game.
-            link.setPreferredFrameRateRange(CAFrameRateRange { minimum: 40.0, maximum: 80.0, preferred: 60.0 });
+            let near = |share: f64| (frames * share) as f32;
+            link.setPreferredFrameRateRange(CAFrameRateRange { minimum: near(0.66), maximum: near(1.34), preferred: near(1.0) });
             unsafe { link.addToRunLoop_forMode(&main, NSRunLoopCommonModes) };
             return Some(Pulse::Display(link));
         }
-        let timer = unsafe { NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(1.0 / 60.0, delegate, sel!(frame:), None, true) };
+        let timer = unsafe { NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(1.0 / frames, delegate, sel!(frame:), None, true) };
         unsafe { main.addTimer_forMode(&timer, NSRunLoopCommonModes) };
         Some(Pulse::Timer(timer))
     }
@@ -139,8 +142,7 @@ struct App {
     seen: bool,
     /// Whether there is power to spare for work nobody is waiting on.
     spare: bool,
-    /// Low Power Mode is the user saying what matters more. The room stays;
-    /// the motion goes.
+    /// Whether Low Power Mode is on. Everything still moves, half as often.
     saving: bool,
 
     lock_wanted: bool,
@@ -683,31 +685,23 @@ impl App {
     /// see to it that there is another frame if anything is still moving.
     fn frame(&mut self, at: f64) {
         // The first after a rest follows on from nothing.
-        let dt = if self.pulse.is_some() { (at - self.last_frame).clamp(0.0, 0.1) as f32 } else { 1.0 / 60.0 };
+        let frames = if self.saving { FRAMES_SAVING } else { FRAMES };
+        let dt = if self.pulse.is_some() { (at - self.last_frame).clamp(0.0, 0.1) } else { 1.0 / frames } as f32;
         self.last_frame = at;
 
         let groove = self.groove();
-        let was = self.cue.pose();
-        self.deck.swinging = !self.saving && self.cue.step(groove, dt);
-        if self.saving {
-            self.cue.jump(groove);
-            // On to the record or off it is a long way to go in no time.
-            if (self.cue.pose().lift - was.lift).abs() > 1e-4 {
-                for wall in &mut self.walls {
-                    wall.dissolve(&self.gpu, &self.deck, 0.7);
-                }
-            }
-        }
+        self.deck.swinging = self.cue.step(groove, dt);
         self.deck.pose = self.cue.pose();
 
-        let target = if groove.is_some() && !self.saving { 1.0 } else { 0.0 };
+        let target = if groove.is_some() { 1.0 } else { 0.0 };
         let tau = if target > self.speed { SPIN_UP } else { COAST };
         self.speed += (target - self.speed) * (1.0 - (-dt / tau).exp());
         if (self.speed - target).abs() < 0.002 {
             self.speed = target;
         }
         self.deck.angle = (self.deck.angle + RPM_33 * self.speed * dt) % std::f32::consts::TAU;
-        self.deck.shutter = RPM_33 * self.speed * SHUTTER;
+        // The shutter is open for half of each frame, as in a film camera.
+        self.deck.shutter = RPM_33 * self.speed * 0.5 / frames as f32;
 
         let mut moving = self.speed > 0.0 || self.deck.swinging;
         for wall in self.walls.iter_mut().filter(|w| w.visible()) {
@@ -718,7 +712,7 @@ impl App {
         self.darkroom.keep_posted(self.deck.pose, moving, self.spare, self.seen);
         self.pulse = match self.pulse.take() {
             _ if !moving || !self.seen => None,
-            None => DELEGATE.with(|d| d.borrow().as_ref().and_then(|d| Pulse::start(self.mtm, d))),
+            None => DELEGATE.with(|d| d.borrow().as_ref().and_then(|d| Pulse::start(self.mtm, d, frames))),
             running => running,
         };
     }
@@ -818,7 +812,11 @@ impl App {
             self.apply_scene();
         }
         self.spare = power_to_spare();
-        self.saving = NSProcessInfo::processInfo().isLowPowerModeEnabled();
+        let saving = NSProcessInfo::processInfo().isLowPowerModeEnabled();
+        if saving != self.saving {
+            // The next frame starts it again, at the new rate.
+            (self.saving, self.pulse) = (saving, None);
+        }
         self.darkroom.keep_posted(self.deck.pose, self.pulse.is_some(), self.spare, self.seen);
         self.update_lock_screen();
         self.follow_lyrics();
