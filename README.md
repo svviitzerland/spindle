@@ -90,8 +90,11 @@ lines are timed, depends entirely on what the database holds for it.
 Spindle is written in Rust. The room is drawn by a small path tracer that
 runs on the GPU through `wgpu` and Metal.
 
-1. **Bake.** The room does not move, so it is traced once into three layers:
-   the picture, the light falling on the album art, and where that art is.
+1. **Bake.** The room does not move, so it is traced once. Light that has
+   bounced around a room is the noisy part of a traced picture and has
+   nothing sharp in it, so it is gathered on its own and smoothed by a
+   filter that stops at every edge. What is kept is three layers: the
+   picture, the light falling on the album art, and where that art is.
 2. **Keep.** The finished layers go to `~/Library/Caches/Spindle`, so the same
    room on the same display never has to be traced twice.
 3. **Develop.** Each frame is one cheap pass that lays your cover into the
@@ -99,7 +102,7 @@ runs on the GPU through `wgpu` and Metal.
    that pass is all that runs.
 
 The tonearm is traced separately, so moving it re-bakes only the corner of
-the frame it can reach.
+the frame that it and its shadow can reach.
 
 ## Build from source
 
@@ -129,7 +132,8 @@ To record the picture at the top of this page from a real desktop, start
 Spindle and run `make hero`: it counts down while you clear
 the desktop and records forty seconds. Press play straight away: the first
 ten seconds are dropped, so the gif opens with the record already turning.
-It writes `docs/hero.gif`. `make hero PLAY=music` presses play for you.
+It writes `docs/hero.gif`. `make hero PLAY=music` presses play for you, and
+`make video` makes the same recording as an mp4, for anywhere that takes one.
 
 The original Swift and SceneKit version is kept on the
 [`swift`](../../tree/swift) branch.

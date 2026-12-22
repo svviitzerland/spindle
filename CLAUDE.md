@@ -38,12 +38,20 @@ command-line renderer, which is all a scene change needs.
 
 ## How a frame is made
 
-The room does not move, so it is traced once (`render/pt.wgsl`) into three
-HDR layers — the picture, the light falling on album art, and where that art
-is — and kept on disk (`render/cache.rs`). Each frame is then one cheap pass
-(`render/comp.wgsl`) that lays the art in, turns the label, and tone maps.
-The tonearm is a separate BVH placed by a matrix, so moving it re-bakes only
-the part of the frame it can reach.
+The room does not move, so it is traced once (`render/pt.wgsl`) and kept on
+disk (`render/cache.rs`). The tracer keeps what is sharp (direct light,
+gloss) apart from the light that has bounced off matte surfaces, which is
+smooth but noisy; `Gpu::resolve` cleans the second with an edge-stopping
+wavelet filter (`fs_atrous` in `render/comp.wgsl`), guided by a cheap pass
+of first-surface normals and distances, and folds everything into three HDR
+layers — the picture, the light falling on album art, and where that art
+is. Each frame is then one cheap pass (`fs` in `comp.wgsl`) that lays the
+art in, turns the label, and tone maps. The tonearm is a separate BVH
+placed by a matrix, so moving it re-bakes only the part of the frame it can
+reach.
+
+Paths are traced in many small passes (`Quality`, 4 a pixel each): the GPU
+traces far more per second that way than in a few large ones.
 
 ## Where things live
 
@@ -57,10 +65,13 @@ the part of the frame it can reach.
 - `src/scene/props.rs` — what else is on the desk.
 - `src/render/` — mesh kit, BVH, the tracer, the bake scheduler, the compositor.
 - `src/app/mod.rs` — the app loop; `wall.rs` is one display's window and bake;
-  `nowplaying.rs` talks to Music and Spotify; `ui.rs` is the menu and settings.
+  `nowplaying.rs` talks to Music and Spotify; `ui.rs` is the menu and settings;
+  `thumbs.rs` draws the scene pictures the settings window shows.
 
-Tuning hooks: `SPINDLE_EXPOSURE=<stops>` and `SPINDLE_STATS=1`. Bake good
-values into the preset afterwards.
+Tuning hooks: `SPINDLE_EXPOSURE=<stops>`, `SPINDLE_STATS=1` and
+`SPINDLE_QUALITY=<passes>x<paths>`. Bake good values into the preset
+afterwards. `scripts/noise.py ref.png a.png` measures a render against a
+reference; use it before and after touching the tracer or the cleaning.
 
 Traps worth knowing before you touch lighting:
 
@@ -71,8 +82,13 @@ Traps worth knowing before you touch lighting:
   through `sheer` materials. Any other thin, bright thing in front of a small
   light will be a field of fireflies.
 - **Anything that changes the picture changes the cache key** (`cache::key`
-  hashes geometry, normals, UVs, materials, lights, camera and the tracer
-  source). If you add an input to the picture, add it there.
+  hashes geometry, normals, UVs, materials, lights, camera and the source of
+  both shaders). If you add an input to the picture, add it there.
+- **The arm's patch is only as big as `Built::arm_reach` says.** That is the
+  arm and where the sun throws its shadow (`shadows` in `scene/mod.rs`); a
+  lamp's shadow is not followed. `a_patch_matches_a_whole_bake` in
+  `render/bake.rs` checks, for the overhead scene, that nothing outside the
+  patch depends on the arm.
 
 ## Commits
 
