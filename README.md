@@ -11,6 +11,8 @@ The platter turns while the track plays. Pause, and the arm goes home.
 
 [Download](../../releases) · [Scenes](#scenes) · [How it works](#how-it-works) · [Build it](#build-from-source)
 
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/spindle/)
+
 <img src="docs/hero.gif" alt="Spindle on the desktop: a record turning in morning light, with the song and its lyrics on the wall">
 
 </div>
